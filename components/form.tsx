@@ -55,9 +55,12 @@ export function Form({
 
 export function Submit({ children, op, kind = "primary" }: { children: React.ReactNode; op?: OpName; kind?: "primary" | "quiet" | "danger" }) {
   const pending = useContext(Pending);
+  const [clicked, setClicked] = useState(false);
+  useEffect(() => { if (!pending) setClicked(false); }, [pending]);
+  // The button that was pressed shows it is working; others in the same form are only disabled.
   return (
-    <button className={`btn btn-${kind}`} disabled={pending} name={op ? "op" : undefined} value={op}>
-      {children}
+    <button className={`btn btn-${kind}`} disabled={pending} aria-busy={pending && clicked} name={op ? "op" : undefined} value={op} onClick={() => setClicked(true)}>
+      {pending && clicked && <i className="spin" aria-hidden />}{children}
     </button>
   );
 }

@@ -2,12 +2,12 @@
 // Defaults for the specs' "Open Decisions". The business owner has not signed
 // these off; change them here and the whole app follows.
 // ---------------------------------------------------------------------------
-export const SLA_HOURS = 24; //            OD-05/FD-05: calendar hours, counted from arrival at the current tier
-export const DAILY_CAP = 8; //             OD-05: Shehshadi's approvals + meetings per day before Basil is alerted
+export const SLA_HOURS = 24; //            OD-05/FD-05: calendar hours, counted from arrival at the current gate
+export const DAILY_CAP = 8; //             OD-05: Shehshadi's Creative QA items + meetings per day before Basil is alerted
 export const MAX_FOCUS = 2; //             OD-06: Top Focus marks up to two tasks a day; it does not limit other work
 export const OVERRUN_MINS = 120; //        BR-15; the matching rule in db/schema.ts is overrun_flag
 // OD-01 statuses: see STATUS below.
-// OD-02 Mishal Sir's sign-off is on by default; only Basil or Mishal Sir can switch it off per project.
+// OD-02 (v5.1) Mishal Sir's per-project sign-off is retired in v5.2: Creative QA (Gate 2) is the single creative sign-off.
 // OD-03 every platform is required unless unticked in the brief.
 // OD-04 Campaign ID is required, the Ad Library link is optional.
 // OD-07 both backups are offered, with no ranking between them.
@@ -15,10 +15,33 @@ export const OVERRUN_MINS = 120; //        BR-15; the matching rule in db/schema
 // OD-09 CPL and ROAS are typed in by hand.
 // OD-13 only an approved creative can be reopened, by Basil or Mishal Sir, and only before anything is published.
 // OD-14 workflow type and Meta Ad choice are fixed once a project is created.
+//
+// v5.2 "Items requiring confirmation" (section 11). Defaults until the business confirms:
+// CF-1 Gate 1 rejection: the task stops as "Not approved". Its creator (or a lead) edits the brief and resubmits it to Basil.
+// CF-2 Gate 2 rejection: "Copy Fix" goes back to the writer, then the creative reopens by itself; the other tags go back
+//      to the creative's own owner (designer or editor). It does not go back to the task's creator.
+// CF-3 Basil's spot-check flag is informational only. It never holds publication.
+// CF-4 Mishal Sir must give a reason for every urgent override.
+// CF-5 Source Tag values: TASK_SOURCES below, maintained in this file.
+// CF-6 Active logins: 14 (the original 12 plus Abiram and Sai).
+// CF-7 Only a scope approver (Basil) can pre-approve a recurring template for Auto-Go-Ahead; the approver and time are
+//      stored on the template, and editing is not possible, so a changed routine needs a new template and a new approval.
+// Approval forwarding (section 13) applies to Gate 2. Basil may approve an item pending with Shehshadi at any time,
+// but may only send it back (or escalate it) once Shehshadi has forwarded it to him.
 
 export const LANGS = { EN: "English", ML: "Malayalam", TA: "Tamil" } as const;
 export const PRIORITIES = ["Critical", "High", "Medium", "Low"] as const;
-export const REASON_TAGS = ["Brief", "Copy", "Design", "Edit"] as const;
+/** Each gate has its own rejection reasons; the server and the database refuse a reason from the other gate. */
+export const GATE1_REASONS = ["Not Priority", "Duplicate", "Hold for Branch"] as const;
+export const GATE2_REASONS = ["Copy Fix", "Brand/Tamil Tone", "Design Polish"] as const;
+export const GATE_NAMES: Record<string, string> = { scope: "Gate 1 · Scope / Go-Ahead", creative: "Gate 2 · Creative QA", override: "Urgent override" };
+/** Where a piece of work came from. Mandatory on every new task (CF-5). */
+export const TASK_SOURCES = [
+  "Branch request", "Management direction", "Campaign calendar", "Meeting action", "Market audit", "Routine", "Team idea",
+] as const;
+export const FREQUENCIES: Record<string, string> = { daily: "Every working day (Mon–Sat)", weekly: "Every week", monthly: "Every month" };
+export const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+export const COMMENT_REFERS: Record<string, string> = { status: "Work status", brief: "Brief", version: "Submitted version", decision: "Approval decision" };
 export const SHOOT_REASONS = ["Field Delay", "Traffic", "Setup Wait", "Extra Takes"] as const;
 export const SOURCES = ["Meta Ad", "Organic", "GMB", "Walk-in", "Referral"] as const;
 export const DROPOFFS = ["Price", "Trust", "Follow-up", "Stock", "Competitor"] as const;
@@ -30,10 +53,12 @@ export const TEXT_ASSETS: string[] = ["Colour", "Tamil glossary", "Guideline"]; 
 export const STATUS: Record<string, string> = {
   locked: "Locked",
   ready: "Ready",
+  pending_go_ahead: "Awaiting go-ahead",
   in_progress: "In progress",
-  pending_approval: "Pending approval",
+  pending_approval: "In Creative QA",
   changes_requested: "Changes requested",
   blocked: "Blocked",
+  rejected: "Not approved",
   completed: "Completed",
 };
 export const OPEN = ["ready", "in_progress", "changes_requested"];
@@ -60,43 +85,44 @@ export type Stage = {
   after?: string;
 };
 const brief: Stage = { key: "brief", type: "brief", title: "Brief", roles: [] };
-const approval = (after: string): Stage => ({ key: "approval", type: "approval", title: "Approval", roles: [], after });
+/** Gate 1: nothing after the brief starts until Basil gives the go-ahead. */
+const scope: Stage = { key: "scope", type: "scope", title: "Scope / Go-Ahead", roles: [], after: "brief" };
+/** Gate 2: mirrors the creative's Creative QA, so the pipeline shows it as a step. */
+const approval = (after: string): Stage => ({ key: "approval", type: "approval", title: "Creative QA", roles: [], after });
 const social: Stage = { key: "social", type: "social", title: "Social media post", roles: ["social", "allrounder"], after: "approval" };
 const ads: Stage = { key: "ads", type: "ads", title: "Meta Ads launch", roles: ["allrounder", "social"], after: "approval" };
 const design: Stage = { key: "design", type: "design", title: "Poster design", roles: ["designer", "tamil_designer", "allrounder"], after: "copy" };
-const copy: Stage = { key: "copy", type: "copy", title: "Copy", roles: ["writer", "strategist"], after: "brief" };
+const copy: Stage = { key: "copy", type: "copy", title: "Copy", roles: ["writer", "strategist"], after: "scope" };
+const directory: Stage = { key: "directory", type: "directory", title: "SEO & directory post", roles: ["seo", "social"], after: "approval" };
 
 export const WORKFLOWS: Record<string, { name: string; hint: string; stages: Stage[] }> = {
   campaign: {
     name: "Campaign poster",
-    hint: "Copy, three poster sizes, approval, then social posts and Meta Ads",
-    stages: [brief, copy, design, approval("design"), social, ads],
+    hint: "Copy, three poster sizes, approval, then social posts, directory posts and Meta Ads",
+    stages: [brief, scope, copy, design, approval("design"), social, directory, ads],
   },
   standalone: {
     name: "Standalone poster",
     hint: "Copy, poster, approval, then social and directory posts. No Meta Ads",
-    stages: [
-      brief, copy, design, approval("design"), social,
-      { key: "directory", type: "directory", title: "SEO & directory post", roles: ["seo", "social"], after: "approval" },
-    ],
+    stages: [brief, scope, copy, design, approval("design"), social, directory],
   },
   video: {
     name: "Video / Reel",
-    hint: "Script, branch shoot, edit, approval, then publishing",
+    hint: "Script, branch shoot, edit, approval, then social and directory posts",
     stages: [
-      brief,
+      brief, scope,
       { ...copy, title: "Script" },
       { key: "shoot", type: "shoot", title: "Branch shoot", roles: ["video", "allrounder"], after: "copy" },
       { key: "edit", type: "edit", title: "Video edit", roles: ["video", "allrounder"], after: "shoot" },
-      approval("edit"), social, ads,
+      approval("edit"), social, directory, ads,
     ],
   },
   seo: {
     name: "SEO",
     hint: "Keywords and outline, draft, then publish and rank check",
     stages: [
-      brief,
-      { key: "keywords", type: "note", title: "Keywords & outline", roles: ["seo"], after: "brief" },
+      brief, scope,
+      { key: "keywords", type: "note", title: "Keywords & outline", roles: ["seo"], after: "scope" },
       { ...copy, title: "Blog / GMB draft", after: "keywords" },
       { key: "publish", type: "seo_publish", title: "Publish & rank check", roles: ["seo", "social"], after: "copy" },
     ],
@@ -104,14 +130,14 @@ export const WORKFLOWS: Record<string, { name: string; hint: string; stages: Sta
   meeting: {
     name: "Meeting",
     hint: "One meeting that closes with minutes and action items",
-    stages: [brief, { key: "meeting", type: "meeting", title: "Hold meeting & write MOM", roles: ["strategist", "head"], after: "brief" }],
+    stages: [brief, scope, { key: "meeting", type: "meeting", title: "Hold meeting & write MOM", roles: ["strategist", "head"], after: "scope" }],
   },
   audit: {
     name: "Market audit",
     hint: "Branch diagnosis, then a marketing response",
     stages: [
-      brief,
-      { key: "audit", type: "audit", title: "Branch audit", roles: ["analyst"], after: "brief" },
+      brief, scope,
+      { key: "audit", type: "audit", title: "Branch audit", roles: ["analyst"], after: "scope" },
       { key: "action", type: "note", title: "Decide marketing response", roles: ["strategist", "head"], after: "audit" },
     ],
   },
@@ -120,6 +146,8 @@ export const stagesFor = (type: string, metaAd: boolean) =>
   WORKFLOWS[type].stages.filter((s) => s.type !== "ads" || metaAd);
 
 export const CREATIVE = ["design", "edit"];
+/** Steps the system runs by itself: nobody works on them, so they stay out of queues, workload and overdue counts. */
+export const AUTOMATIC = ["parent", "approval", "scope"];
 export const PUBLISHING = ["social", "directory", "ads", "seo_publish"];
 
 export const COPY_FIELDS: Record<string, string> = {
@@ -158,8 +186,8 @@ export function creativeFormats(workflow: string): { key: string; required: bool
 }
 
 export const PLATFORMS: Record<string, string[]> = {
-  social: ["Instagram", "Facebook", "LinkedIn"],
-  directory: ["Google Business Profile", "Pinterest", "Other directory"],
+  social: ["Instagram", "Facebook", "LinkedIn", "Pinterest", "Other directory"],
+  directory: ["Google Business Profile"],
 };
 
 export const SKILL_TAG: Record<string, string> = {

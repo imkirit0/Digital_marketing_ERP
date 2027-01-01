@@ -13,7 +13,7 @@ export default async function Me() {
       <Section title="Profile">
         <dl className="kv">
           <div><dt>Role</dt><dd>{u.role_title}</dd></div>
-          <div><dt>Approval tier</dt><dd>{u.approval_tier || "Not an approver"}</dd></div>
+          <div><dt>Approval rights</dt><dd>{[u.can_scope_approve && "Gate 1 Scope / Go-Ahead", u.can_creative_approve && "Gate 2 Creative QA", u.can_override && "Urgent override"].filter(Boolean).join(", ") || "None. You can create tasks; approvers decide them"}</dd></div>
           <div><dt>Skills</dt><dd>{u.skills.join(", ") || "None listed"}</dd></div>
           <div><dt>Backup during leave</dt><dd>{people.filter((p) => u.backup_ids.includes(p.id)).map((p) => p.full_name).join(" or ") || "None set"}</dd></div>
           <div><dt>Availability</dt><dd>{u.is_on_leave ? "On leave" : "Available"}</dd></div>

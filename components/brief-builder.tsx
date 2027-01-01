@@ -1,14 +1,15 @@
 "use client";
 import { useState } from "react";
-import { LANGS, PLATFORMS, WORKFLOWS, stagesFor } from "@/lib/config";
+import { LANGS, PLATFORMS, TASK_SOURCES, WORKFLOWS, stagesFor } from "@/lib/config";
 import { Form, Submit } from "./form";
+import { RepeatFields } from "./repeat-fields";
 
 type Person = { id: number; full_name: string; role: string; branch_ids: number[] | null; is_on_leave: boolean };
 type Branch = { id: number; name: string; default_lang: string };
 
-export function BriefBuilder({ branches, people, canWaive, initial }: {
-  branches: Branch[]; people: Person[]; canWaive: boolean;
-  initial: { branch: number | null; insight: string; auditId: number | null; start: string; end: string };
+export function BriefBuilder({ branches, people, canPreApprove, passesGate1, initial }: {
+  branches: Branch[]; people: Person[]; canPreApprove: boolean; passesGate1: boolean;
+  initial: { branch: number | null; insight: string; auditId: number | null; start: string; end: string; source: string };
 }) {
   const [type, setType] = useState("campaign");
   const [branch, setBranch] = useState(initial.branch ?? branches[0]?.id);
@@ -58,7 +59,12 @@ export function BriefBuilder({ branches, people, canWaive, initial }: {
             </select>
           </label>
         </div>
-        <label className="field">Project name<input className="input" name="name" maxLength={200} /></label>
+        <div className="grid2">
+          <label className="field">Project name<input className="input" name="name" maxLength={200} /></label>
+          <label className="field">Source tag <small>where this work came from</small>
+            <select className="input" name="source_tag" defaultValue={initial.source}><option value="" disabled>Choose a source</option>{TASK_SOURCES.map((x) => <option key={x}>{x}</option>)}</select>
+          </label>
+        </div>
         <label className="field">Goal<input className="input" name="goal" placeholder="What should this get people to do?" /></label>
         <label className="field">Offer <small>optional</small><input className="input" name="offer" /></label>
         <label className="field">Brief<textarea className="input" name="brief_text" rows={5} placeholder="Audience, key message, must-haves, things to avoid" /></label>
@@ -93,11 +99,15 @@ export function BriefBuilder({ branches, people, canWaive, initial }: {
           <div className="row">
             {PLATFORMS[s.type].map((p) => <label key={p} className="check"><input type="checkbox" name="platforms" value={p} defaultChecked /> {p}</label>)}
           </div>
+          <p className="muted mt-1">Untick every box to leave this step out.</p>
         </fieldset>
       ))}
-      {canWaive && stages.some((s) => s.type === "approval") && (
-        <label className="check"><input type="checkbox" name="skip_final_signoff" /> Basil&apos;s approval is final (skip Mishal Sir&apos;s sign-off)</label>
-      )}
+      <label className="check"><input type="checkbox" name="spot_check_flag" defaultChecked={false} /> Flag for Basil&apos;s spot-check (major launch, advertisement or other high-impact campaign)</label>
+      <RepeatFields canPreApprove={canPreApprove} />
+      <p className="muted">
+        {passesGate1 ? "You can give the go-ahead, so work starts straight away." : "Basil gives the go-ahead (Gate 1) before any step starts."}
+        {stages.some((s) => s.type === "approval") && " Shehshadi signs off the creative (Gate 2) before publishing."}
+      </p>
       <div><Submit>Create project</Submit></div>
     </Form>
   );

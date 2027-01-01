@@ -47,6 +47,12 @@ export class Input {
     if (!/^\d{1,9}$/.test(s) || Number(s) < min) throw new UserError(`${label} must be a whole number of at least ${min}.`);
     return Number(s);
   }
+  /** Every text field, for saving a form to replay later. */
+  entries(skip: string[] = []) {
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of this.data.entries()) if (typeof v === "string" && !skip.includes(k)) (out[k] ??= []).push(v);
+    return out;
+  }
   list(name: string) {
     return this.data.getAll(name).filter((v): v is string => typeof v === "string" && v !== "");
   }

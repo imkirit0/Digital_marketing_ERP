@@ -15,6 +15,8 @@ const PATHS = {
   menu: "M2 4h12M2 8h12M2 12h12",
   bell: "M4 11V7a4 4 0 0 1 8 0v4l1 1.5H3zM6.5 14h3",
   plus: "M8 3v10M3 8h10",
+  routines: "M3 7a5 5 0 0 1 9-2.5M12 2v3H9M13 9a5 5 0 0 1-9 2.5M4 14v-3h3",
+  comment: "M2.5 3h11v8H7l-3 2.5V11H2.5z",
   alert: "M8 2.5 14.5 13.5h-13zM8 6.5v3.2M8 11.5v.1",
   brief: "M4 2h5.5L12.5 5v9H4zM6.5 8h4M6.5 10.8h4",
   copy: "M3 13l.7-3L11 2.7 13.3 5 6 12.3zM9.5 4.2l2.3 2.3",
@@ -25,7 +27,9 @@ const PATHS = {
   directory: "M8 14s4.5-4 4.5-7.5a4.5 4.5 0 0 0-9 0C3.5 10 8 14 8 14zM8 5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z",
   seo_publish: "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM2 8h12M8 2c2 1.8 2.5 4 2.5 6S10 12.2 8 14c-2-1.8-2.5-4-2.5-6S6 3.8 8 2z",
 };
-const ALIAS: Record<string, keyof typeof PATHS> = { shoot: "shoots", meeting: "meetings", audit: "market", approval: "approvals", note: "tasks" };
+const ALIAS: Record<string, keyof typeof PATHS> = {
+  shoot: "shoots", meeting: "meetings", audit: "market", approval: "approvals", scope: "approvals", note: "tasks", "tasks/new": "plus",
+};
 
 export const Icon = ({ name }: { name: string }) => (
   <svg className="icon" viewBox="0 0 16 16" aria-hidden><path d={PATHS[(ALIAS[name] ?? name) as keyof typeof PATHS] ?? PATHS.tasks} /></svg>

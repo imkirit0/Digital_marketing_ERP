@@ -14,7 +14,7 @@ export default async function Branch({ params }: { params: Promise<{ id: string 
   const [b] = await q(`SELECT * FROM branches WHERE id=$1`, [id]);
   if (!b || !canSeeBranch(u, id)) notFound();
   const [assets, tasks] = await Promise.all([q(`SELECT * FROM branch_assets WHERE branch_id=$1 ORDER BY id`, [id]), listTasks(q, [id], { status: "open" })]);
-  const open = tasks.filter((t) => t.status !== "locked" && t.stage_type !== "approval");
+  const open = tasks.filter((t) => t.status !== "locked" && !["approval", "scope"].includes(t.stage_type));
   const kinds = ASSET_KINDS.filter((k) => assets.some((a) => a.kind === k));
   return (
     <>

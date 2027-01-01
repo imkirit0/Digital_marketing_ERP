@@ -1,15 +1,19 @@
 // Every change to data goes through an operation in OPS. Each one checks permission and rules itself,
 // so calling the endpoint directly gives no more power than the screens do.
-import type { Q, Row } from "./db";
+import type { Db, Q, Row } from "./db";
 import { Denied, Input, UserError, isHttps } from "./form";
 import * as C from "./config";
 import { checkPassword, hashPassword } from "./password";
-import { fmtDateTime, istDate } from "./time";
+import { fmtDate, fmtDateTime, istDate, istInput } from "./time";
 
 export type User = {
-  id: number; username: string; full_name: string; role_title: string; role: string; approval_tier: number;
+  id: number; username: string; full_name: string; role_title: string; role: string;
+  /** Access level for everything except the approval gates: 0 team, 1 lead, 2 manager, 3 executive. */
+  approval_tier: number;
   skills: string[]; backup_ids: number[]; branch_ids: number[] | null; is_on_leave: boolean; is_active: boolean;
   must_change_password: boolean;
+  /** v5.2 gate rights. Only these decide who may approve, never the access level. */
+  can_scope_approve: boolean; can_creative_approve: boolean; can_override: boolean;
 };
 export type Result = { message: string; redirect?: string };
 type Op = (q: Q, u: User, f: Input) => Promise<Result>;
@@ -32,6 +36,18 @@ const notify = async (q: Q, userId: number | null, trigger: string, message: str
       [userId, trigger, message, link, key]);
 };
 
+/** One alert to several people in a single query (each query is a network round trip to the database). */
+const notifyMany = async (q: Q, ids: (number | null | undefined)[], trigger: string, message: string, link: string) => {
+  const list = [...new Set(ids.filter((x): x is number => !!x))];
+  if (list.length)
+    await q(`INSERT INTO notifications (user_id, trigger_type, message, link) SELECT unnest($1::int[]), $2, $3, $4`, [list, trigger, message, link]);
+};
+/** Alerts everyone at the given access levels who can open the branch, in one query. */
+const notifyTier = (q: Q, tiers: number[], branchId: number | null, trigger: string, message: string, link: string) =>
+  q(`INSERT INTO notifications (user_id, trigger_type, message, link)
+     SELECT id, $3, $4, $5 FROM users WHERE approval_tier=ANY($1::int[]) AND is_active AND ($2::int IS NULL OR branch_ids IS NULL OR $2=ANY(branch_ids))`,
+    [tiers, branchId, trigger, message, link]);
+
 function needTier(u: User, tier: number, what: string) {
   if (u.approval_tier < tier) throw new Denied(`You don't have permission to ${what}.`);
 }
@@ -46,9 +62,16 @@ async function activeBranch(q: Q, u: User, id: number) {
   if (!b.is_active) throw new UserError(`${b.name} is inactive, so new work can't be added to it.`);
   return b;
 }
-/** Approvers at a tier. Pass the branch whenever the news is about one, so nobody hears about work they can't open. */
+/** People at an access level. Pass the branch whenever the news is about one, so nobody hears about work they can't open. */
 const byTier = (q: Q, tier: number, branchId: number | null = null) =>
   q<User>(`SELECT * FROM users WHERE approval_tier=$1 AND is_active AND ($2::int IS NULL OR branch_ids IS NULL OR $2=ANY(branch_ids)) ORDER BY id`, [tier, branchId]);
+
+type Cap = "can_scope_approve" | "can_creative_approve" | "can_override";
+/** People holding a gate right who can open the branch. `cap` always comes from the code, never from input. */
+const withCap = (q: Q, cap: Cap, branchId: number | null = null) =>
+  q<User>(`SELECT * FROM users WHERE ${cap} AND is_active AND ($1::int IS NULL OR branch_ids IS NULL OR $1=ANY(branch_ids)) ORDER BY id`, [branchId]);
+
+export const isApprover = (u: User) => u.can_scope_approve || u.can_creative_approve || u.can_override;
 
 async function assignee(q: Q, id: number, branchId: number): Promise<User> {
   const [a] = await q<User>(`SELECT * FROM users WHERE id=$1 AND is_active`, [id]);
@@ -57,10 +80,12 @@ async function assignee(q: Q, id: number, branchId: number): Promise<User> {
   return a;
 }
 
-/** Locks the project, then the task, so two people finishing sibling tasks can't race. */
+/** Locks the project, then the task, so two people finishing sibling tasks (or deciding one approval) can't race. */
 async function lockTask(q: Q, u: User, id: number): Promise<Row> {
-  await q(`SELECT 1 FROM projects WHERE id=(SELECT project_id FROM tasks WHERE id=$1) FOR UPDATE`, [id]);
-  const [t] = await q(`SELECT * FROM tasks WHERE id=$1 FOR UPDATE`, [id]);
+  // One round trip: the CTE takes the project lock first, then the task row is locked.
+  const [t] = await q(
+    `WITH p AS (SELECT 1 FROM projects WHERE id=(SELECT project_id FROM tasks WHERE id=$1) FOR UPDATE)
+     SELECT t.* FROM tasks t WHERE t.id=$1 AND (SELECT count(*) FROM p) >= 0 FOR UPDATE OF t`, [id]);
   if (!t) throw new UserError("This task no longer exists.");
   needBranch(u, t.branch_id);
   return t;
@@ -75,6 +100,8 @@ async function workableTask(q: Q, u: User, f: Input, types?: string[]) {
     const [p] = await q(`SELECT title FROM tasks WHERE id=$1`, [t.predecessor_id]);
     throw new UserError(`This task is locked until "${p?.title ?? "the previous step"}" is finished.`);
   }
+  if (t.status === "pending_go_ahead") throw new UserError("This task is waiting for Basil's go-ahead. Work starts once it is given.");
+  if (t.status === "rejected") throw new UserError("This task was not approved at Gate 1, so no work is due on it.");
   if (!C.OPEN.includes(t.status)) throw new UserError(`This task is ${C.STATUS[t.status].toLowerCase()}, so it can't be changed.`);
   if (!t.assigned_to) throw new UserError("This task has no owner. Assign it before starting work.");
   return t;
@@ -83,7 +110,10 @@ const project = async (q: Q, id: number | null) => (id ? (await q(`SELECT * FROM
 const link = (id: number) => `/tasks/${id}`;
 async function tellOwner(q: Q, t: Row, trigger: string, message: string) {
   if (t.assigned_to) await notify(q, t.assigned_to, trigger, message, link(t.id));
-  else for (const h of await byTier(q, 2, t.branch_id)) await notify(q, h.id, "Unassigned", `Needs an owner: ${t.title}`, link(t.id));
+  else await notifyTier(q, [2], t.branch_id, "Unassigned", `Needs an owner: ${t.title}`, link(t.id));
+}
+async function tellCreator(q: Q, t: Row, u: User, message: string) {
+  if (t.created_by_user_id !== u.id) await notify(q, t.created_by_user_id, "GateDecision", message, link(t.id));
 }
 /** Sends a finished task back as a revision. Its owner may have left since, and then it needs a new one. */
 async function sendBack(q: Q, id: number, trigger: string, message: string) {
@@ -100,14 +130,15 @@ async function noRunningTimer(q: Q, taskId: number) {
 /** Completes a task once, unlocks what depends on it, and closes the parent when every child is done. */
 async function finish(q: Q, u: User, t: Row) {
   const done = await q(
-    `UPDATE tasks SET status='completed', completed_at=now(), approval_tier=NULL, tier_since=NULL
+    `UPDATE tasks SET status='completed', completed_at=now(), approval_tier=NULL, tier_since=NULL, gate=NULL, gate_since=NULL, forwarded_to='{}'
      WHERE id=$1 AND status<>'completed' RETURNING id`, [t.id]);
   if (!done.length) return;
   await log(q, u.id, "task", t.id, "Completed");
   // A step that was already done once and got sent back returns as a revision, not as new work.
+  // Gate steps never unlock by themselves: Creative QA follows its creative, Go-ahead is opened by openScopeGate.
   const next = await q(
     `UPDATE tasks SET status = CASE WHEN revision_count>0 THEN 'changes_requested' ELSE 'ready' END
-     WHERE predecessor_id=$1 AND status='locked' AND stage_type<>'approval' RETURNING *`, [t.id]);
+     WHERE predecessor_id=$1 AND status='locked' AND stage_type NOT IN ('approval','scope') RETURNING *`, [t.id]);
   for (const n of next) {
     await log(q, u.id, "task", n.id, "Unlocked", `"${t.title}" was finished`);
     const verb = t.stage_type === "copy" ? "Copy ready" : "Ready to start";
@@ -124,33 +155,6 @@ async function finish(q: Q, u: User, t: Row) {
   }
 }
 
-/** Puts a creative in one approver tier's queue and keeps the visible Approval step in line with it. */
-async function sendToTier(q: Q, t: Row, tier: number) {
-  await q(`UPDATE tasks SET status='pending_approval', approval_tier=$2, tier_since=now() WHERE id=$1`, [t.id, tier]);
-  const approvers = await byTier(q, tier, t.branch_id);
-  await q(`UPDATE tasks SET status='pending_approval', assigned_to=$2 WHERE predecessor_id=$1 AND stage_type='approval'`,
-    [t.id, approvers[0]?.id ?? null]);
-  // With nobody at this tier for the branch, the next tier can still approve by fast track.
-  for (const a of approvers.length ? approvers : await byTier(q, tier + 1, t.branch_id)) await notify(q, a.id, "PendingApproval", `Waiting for your approval: ${t.title}`, link(t.id));
-}
-const relockApproval = (q: Q, id: number) =>
-  q(`UPDATE tasks SET status='locked', assigned_to=NULL, completed_at=NULL WHERE predecessor_id=$1 AND stage_type='approval'`, [id]);
-
-const latestVersion = async (q: Q, id: number) =>
-  (await q(`SELECT * FROM creative_versions WHERE task_id=$1 ORDER BY version_no DESC LIMIT 1`, [id]))[0];
-
-async function reviewable(q: Q, u: User, f: Input) {
-  const t = await lockTask(q, u, f.int("task_id", "Task"));
-  if (!C.CREATIVE.includes(t.stage_type)) throw new UserError("Only creatives go through approval.");
-  if (u.approval_tier < 1) throw new Denied("Only approvers can review creatives.");
-  if (t.status !== "pending_approval") throw new UserError("This creative is no longer waiting for approval.");
-  if (u.approval_tier < t.approval_tier) throw new Denied(`This creative is waiting at tier ${t.approval_tier}, above your approval level.`);
-  const v = await latestVersion(q, t.id);
-  if (v.id !== f.int("version_id", "Version"))
-    throw new UserError("A newer version was submitted while you were reviewing. Refresh to see it before deciding.");
-  return { t, v };
-}
-
 const CREDENTIAL = /pass\s*(word|wd|code|phrase)|\bpwd\b|\bpin\s*[:=]|api[ _-]?key|secret|\btoken\b|credential|:\/\/[^/\s]+:[^/\s]+@/i;
 
 async function setPriorityOn(q: Q, u: User, t: Row, value: string, reason: string) {
@@ -158,15 +162,127 @@ async function setPriorityOn(q: Q, u: User, t: Row, value: string, reason: strin
   await log(q, u.id, "task", t.id, t.priority ? "Priority changed" : "Priority set", reason, { priority: t.priority }, { priority: value });
 }
 
-/** Column names come from the code below, never from input. */
+/** Column names come from the code below, never from input. The authenticated user is always the creator. */
 async function insertTask(q: Q, u: User, v: Record<string, unknown>) {
   const cols = Object.keys(v);
   const [t] = await q(
-    `INSERT INTO tasks (created_by, ${cols.join(",")}) VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(",")}) RETURNING *`,
+    `INSERT INTO tasks (created_by_user_id, ${cols.join(",")}) VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(",")}) RETURNING *`,
     [u.id, ...Object.values(v)]);
   await log(q, u.id, "task", t.id, "Created");
   return t;
 }
+
+// ---------- gate log ----------
+type GateEntry = {
+  task_id: number; version_id?: number | null; gate_type: "scope" | "creative" | "override"; overridden_gate?: "scope" | "creative";
+  decision: "approved" | "rejected" | "auto"; reject_reason_tag?: string; actor_id?: number; pending_with?: number | null;
+  is_intervention?: boolean; note?: string;
+};
+const gateLog = (q: Q, e: GateEntry) =>
+  q(`INSERT INTO gate_logs (task_id, version_id, gate_type, overridden_gate, decision, reject_reason_tag, actor_id, pending_with, is_intervention, note)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [e.task_id, e.version_id ?? null, e.gate_type, e.overridden_gate ?? null, e.decision, e.reject_reason_tag ?? null,
+      e.actor_id ?? null, e.pending_with ?? null, e.is_intervention ?? false, e.note ?? ""]);
+
+/** What a second, late reviewer is told: the first valid decision has already closed the item. */
+async function alreadyDecided(q: Q, t: Row) {
+  const [g] = await q(
+    `SELECT g.*, u.full_name FROM gate_logs g LEFT JOIN users u ON u.id=g.actor_id WHERE g.task_id=$1 ORDER BY g.id DESC LIMIT 1`, [t.id]);
+  if (!g) return "This is no longer waiting for a decision. Refresh to see where it is.";
+  const what = g.decision === "auto" ? "Auto-Go-Ahead" : g.gate_type === "override" ? "urgent override" : g.decision;
+  return `Already actioned: ${what} by ${g.full_name ?? "the system"} at ${fmtDateTime(g.decided_at)}. Refresh to see it.`;
+}
+
+/** Tells a gate's approvers. With nobody for the branch, the next level up hears instead, so nothing waits unseen. */
+async function tellGate(q: Q, t: Row, gate: "scope" | "creative", message: string) {
+  const send = (cap: Cap) => q(
+    `INSERT INTO notifications (user_id, trigger_type, message, link)
+     SELECT id, $2, $3, $4 FROM users WHERE ${cap} AND is_active AND (branch_ids IS NULL OR $1=ANY(branch_ids)) RETURNING 1`,
+    [t.branch_id, gate === "scope" ? "PendingGoAhead" : "PendingApproval", message, link(t.id)]);
+  if (!(await send(gate === "scope" ? "can_scope_approve" : "can_creative_approve")).length) await send(gate === "scope" ? "can_override" : "can_scope_approve");
+}
+
+// ---------- Gate 1: Scope / Go-Ahead ----------
+type CreateOpts = { templateId?: number; autoGoAhead?: boolean };
+
+/** Lets a one-off task, or a project's Go-ahead step, through Gate 1. */
+async function passScope(q: Q, u: User, t: Row) {
+  if (t.stage_type === "scope") return finish(q, u, t);
+  const [fresh] = await q(`UPDATE tasks SET status='ready', gate=NULL, gate_since=NULL WHERE id=$1 RETURNING *`, [t.id]);
+  await tellOwner(q, fresh, "Assigned", `Assigned to you: ${fresh.title}`);
+}
+
+/**
+ * Puts new work in Basil's Gate 1 queue. It passes straight through only for a pre-approved routine (Auto-Go-Ahead),
+ * or when its creator holds the right to decide Gate 1 (or to override it); each case is logged.
+ */
+async function openScopeGate(q: Q, u: User, t: Row, opts: CreateOpts): Promise<"pending" | "auto" | "approved"> {
+  if (opts.autoGoAhead) {
+    await q(`UPDATE tasks SET is_auto_go_ahead=true WHERE ${t.project_id ? "project_id" : "id"}=$1`, [t.project_id ?? t.id]);
+    await gateLog(q, { task_id: t.id, gate_type: "scope", decision: "auto", note: `Pre-approved routine #${opts.templateId}` });
+    await log(q, null, "task", t.id, "Auto-Go-Ahead", `Pre-approved routine #${opts.templateId}. Shown on Basil's dashboard.`);
+    await passScope(q, u, t);
+    return "auto";
+  }
+  if (u.can_scope_approve || u.can_override) {
+    await gateLog(q, u.can_scope_approve
+      ? { task_id: t.id, gate_type: "scope", decision: "approved", actor_id: u.id, note: "Created by the scope approver" }
+      : { task_id: t.id, gate_type: "override", overridden_gate: "scope", decision: "approved", actor_id: u.id, note: "Created by Mishal Sir" });
+    await log(q, u.id, "task", t.id, "Go-ahead given", "Created by an approver");
+    await passScope(q, u, t);
+    return "approved";
+  }
+  await q(`UPDATE tasks SET status='pending_go_ahead', gate='scope', gate_since=now() WHERE id=$1`, [t.id]);
+  await tellGate(q, t, "scope", `Needs your go-ahead: ${t.title}`);
+  return "pending";
+}
+
+async function pendingScope(q: Q, u: User, f: Input) {
+  if (!u.can_scope_approve) throw new Denied("Only the scope approver (Basil) can decide Gate 1.");
+  const t = await lockTask(q, u, f.int("task_id", "Task"));
+  if (t.status !== "pending_go_ahead") throw new UserError(await alreadyDecided(q, t));
+  return t;
+}
+
+const goAhead: Op = async (q, u, f) => {
+  const t = await pendingScope(q, u, f);
+  const note = f.str("note", 1000);
+  const owner = f.optInt("assigned_to", "Owner");
+  if (owner && t.stage_type !== "scope" && owner !== t.assigned_to) {
+    const a = await assignee(q, owner, t.branch_id);
+    const [prev] = await q(`SELECT full_name FROM users WHERE id=$1`, [t.assigned_to]);
+    await q(`UPDATE tasks SET assigned_to=$2 WHERE id=$1`, [t.id, a.id]);
+    await log(q, u.id, "task", t.id, "Reassigned", "Owner chosen at go-ahead", { owner: prev?.full_name ?? null }, { owner: a.full_name });
+  }
+  await gateLog(q, { task_id: t.id, gate_type: "scope", decision: "approved", actor_id: u.id, note });
+  await log(q, u.id, "task", t.id, "Go-ahead given", note);
+  await passScope(q, u, t);
+  await tellCreator(q, t, u, `Go-ahead given: ${t.title}`);
+  return { message: "Go-ahead given. Work can start" };
+};
+
+const rejectScope: Op = async (q, u, f) => {
+  const t = await pendingScope(q, u, f);
+  const tag = f.oneOf("reject_reason_tag", "Reason", C.GATE1_REASONS);
+  const note = f.str("note", 2000);
+  await gateLog(q, { task_id: t.id, gate_type: "scope", decision: "rejected", reject_reason_tag: tag, actor_id: u.id, note });
+  await q(`UPDATE tasks SET status='rejected', gate=NULL, gate_since=NULL WHERE id=$1`, [t.id]);
+  await log(q, u.id, "task", t.id, "Go-ahead refused", note ? `${tag}: ${note}` : tag);
+  await tellCreator(q, t, u, `Not approved (${tag}): ${t.title}`);
+  return { message: `Not approved: ${tag}. The creator has been told` };
+};
+
+/** CF-1: the creator, or a lead, fixes the brief and sends refused work back to Basil. */
+const resubmitScope: Op = async (q, u, f) => {
+  const t = await lockTask(q, u, f.int("task_id", "Task"));
+  if (t.created_by_user_id !== u.id && u.approval_tier < 1) throw new Denied("Only the person who created this work, or a lead, can resubmit it.");
+  if (t.status !== "rejected") throw new UserError("Only work that was not approved can be resubmitted.");
+  const note = f.req("note", "What changed since it was refused", 2000);
+  await q(`UPDATE tasks SET status='pending_go_ahead', gate='scope', gate_since=now() WHERE id=$1`, [t.id]);
+  await log(q, u.id, "task", t.id, "Resubmitted for go-ahead", note);
+  await tellGate(q, t, "scope", `Resubmitted for your go-ahead: ${t.title}`);
+  return { message: "Sent back to Basil for the go-ahead" };
+};
 
 // ---------- working on a task ----------
 const startTask: Op = async (q, u, f) => {
@@ -181,9 +297,10 @@ const blockTask: Op = async (q, u, f) => {
   const t = await workableTask(q, u, f);
   await noRunningTimer(q, t.id);
   const reason = f.req("reason", "What is blocking it", 500);
-  await q(`UPDATE tasks SET status='blocked', blocked_reason=$2 WHERE id=$1`, [t.id, reason]);
+  // Remember where it was, so resuming doesn't turn "Changes requested" (with its feedback) into plain "In progress".
+  await q(`UPDATE tasks SET status='blocked', blocked_from=status, blocked_reason=$2 WHERE id=$1`, [t.id, reason]);
   await log(q, u.id, "task", t.id, "Blocked", reason);
-  for (const h of await byTier(q, 2, t.branch_id)) await notify(q, h.id, "Blocked", `Blocked: ${t.title}`, link(t.id));
+  await notifyTier(q, [2], t.branch_id, "Blocked", `Blocked: ${t.title}`, link(t.id));
   return { message: "Marked as blocked. Basil has been told" };
 };
 
@@ -191,7 +308,7 @@ const unblockTask: Op = async (q, u, f) => {
   const t = await lockTask(q, u, f.int("task_id", "Task"));
   if (!canWorkOn(u, t)) throw new Denied("Only the person assigned to this task can do that.");
   if (t.status !== "blocked") throw new UserError("This task isn't blocked.");
-  await q(`UPDATE tasks SET status='in_progress', blocked_reason=NULL WHERE id=$1`, [t.id]);
+  await q(`UPDATE tasks SET status=coalesce(blocked_from, 'in_progress'), blocked_from=NULL, blocked_reason=NULL WHERE id=$1`, [t.id]);
   await log(q, u.id, "task", t.id, "Unblocked");
   return { message: "Task resumed" };
 };
@@ -217,6 +334,19 @@ const copyReady: Op = async (q, u, f) => {
   return { message: "Copy ready. The next step is unlocked" };
 };
 
+const latestVersion = async (q: Q, id: number) =>
+  (await q(`SELECT * FROM creative_versions WHERE task_id=$1 ORDER BY version_no DESC LIMIT 1`, [id]))[0];
+
+/** Puts a creative in the Gate 2 queue and keeps the visible Creative QA step in line with it. */
+async function sendToCreativeQA(q: Q, t: Row) {
+  await q(`UPDATE tasks SET status='pending_approval', gate='creative', gate_since=now(), forwarded_to='{}', approval_tier=NULL, tier_since=NULL WHERE id=$1`, [t.id]);
+  const [qa] = await withCap(q, "can_creative_approve", t.branch_id);
+  await q(`UPDATE tasks SET status='pending_approval', assigned_to=$2 WHERE predecessor_id=$1 AND stage_type='approval'`, [t.id, qa?.id ?? null]);
+  await tellGate(q, t, "creative", `Waiting for your Creative QA: ${t.title}`);
+}
+const relockApproval = (q: Q, id: number) =>
+  q(`UPDATE tasks SET status='locked', assigned_to=NULL, completed_at=NULL WHERE predecessor_id=$1 AND stage_type='approval'`, [id]);
+
 const submitVersion: Op = async (q, u, f) => {
   const t = await workableTask(q, u, f, C.CREATIVE);
   const p = await project(q, t.project_id);
@@ -238,53 +368,74 @@ const submitVersion: Op = async (q, u, f) => {
   const label = f.bool("is_final") ? "Final" : `v${no}`;
   await q(`INSERT INTO creative_versions (task_id, version_no, label, links, note, uploader_id) VALUES ($1,$2,$3,$4,$5,$6)`,
     [t.id, no, label, JSON.stringify(links), f.str("note", 1000), u.id]);
-  await q(`UPDATE tasks SET tamil_copy=$2, tamil_self_written=$3 WHERE id=$1`, [t.id, tamil, selfWritten]);
+  await q(`UPDATE tasks SET tamil_copy=$2, tamil_self_written=$3, final_approved_at=NULL WHERE id=$1`, [t.id, tamil, selfWritten]);
   await log(q, u.id, "task", t.id, `Submitted ${label}`);
-  await sendToTier(q, t, 1);
-  return { message: `${label} sent for approval` };
+  await sendToCreativeQA(q, t);
+  return { message: `${label} sent to Creative QA` };
 };
 
-// ---------- approval ----------
-const approve: Op = async (q, u, f) => {
-  const { t, v } = await reviewable(q, u, f);
-  const p = await project(q, t.project_id);
-  const pending: number = t.approval_tier;
-  if (pending === 1 && t.tamil_self_written && !f.bool("tamil_checked"))
-    throw new UserError("Confirm you checked the self-written Tamil copy before approving.");
-  if (pending < u.approval_tier) {
-    const reason = f.req("override_reason", "A reason for skipping the lower approval tiers", 500);
-    for (let tier = pending; tier < u.approval_tier; tier++)
-      await q(`INSERT INTO approvals (task_id, version_id, tier_level, decision, auto_bypassed_by, note) VALUES ($1,$2,$3,'Bypassed',$4,$5)`,
-        [t.id, v.id, tier, u.id, `Auto-approved via ${u.full_name} sign-off. ${reason}`]);
-    await log(q, u.id, "task", t.id, "Approval override", reason, { pending_tier: pending }, { approved_by_tier: u.approval_tier });
-  }
-  await q(`INSERT INTO approvals (task_id, version_id, tier_level, decision, approver_id, note) VALUES ($1,$2,$3,'Approved',$4,$5)`,
-    [t.id, v.id, u.approval_tier, u.id, f.str("note", 1000)]);
-  await log(q, u.id, "task", t.id, `Approved ${v.label}`, `Tier ${u.approval_tier}`);
+// ---------- Gate 2: Creative QA ----------
+export type CreativeRole = "owner" | "forwarded" | "intervention";
+/**
+ * Who may decide a pending creative, and in what capacity:
+ * the Creative QA approver herself; a reviewer it was forwarded or escalated to; or Basil stepping in (approve only).
+ */
+export function creativeRole(u: User, t: Row): CreativeRole | null {
+  if (u.can_creative_approve) return "owner";
+  if ((t.forwarded_to ?? []).includes(u.id)) return "forwarded";
+  if (u.can_scope_approve) return "intervention";
+  return null;
+}
 
-  const next = u.approval_tier === 1 ? 2 : u.approval_tier === 2 && p.needs_final_signoff ? 3 : null;
-  if (next) {
-    await sendToTier(q, t, next);
-    return { message: next === 2 ? "Approved. Now with Basil" : "Approved. Now with Mishal Sir" };
-  }
+async function reviewable(q: Q, u: User, f: Input, allowed: CreativeRole[], denied: string) {
+  const t = await lockTask(q, u, f.int("task_id", "Task"));
+  if (!C.CREATIVE.includes(t.stage_type)) throw new UserError("Only creatives go through Creative QA.");
+  const role = creativeRole(u, t);
+  if (!role || !allowed.includes(role)) throw new Denied(denied);
+  if (t.status !== "pending_approval" || t.gate !== "creative") throw new UserError(await alreadyDecided(q, t));
+  const v = await latestVersion(q, t.id);
+  if (v.id !== f.int("version_id", "Version"))
+    throw new UserError("A newer version was submitted while you were reviewing. Refresh to see it before deciding.");
+  return { t, v, role };
+}
+const qaFor = async (q: Q, t: Row) => (await withCap(q, "can_creative_approve", t.branch_id))[0]?.id ?? null;
+
+/** FINAL APPROVED: the creative is done, its Creative QA step closes and publishing unlocks. */
+async function finalApprove(q: Q, u: User, t: Row) {
+  await q(`UPDATE tasks SET final_approved_at=now() WHERE id=$1`, [t.id]);
   await finish(q, u, t);
   const [step] = await q(`SELECT * FROM tasks WHERE predecessor_id=$1 AND stage_type='approval'`, [t.id]);
   if (step) await finish(q, u, step);
-  return { message: "Final approved. Publishing is unlocked" };
+  if (t.assigned_to && t.assigned_to !== u.id) await notify(q, t.assigned_to, "FinalApproved", `Final approved: ${t.title}`, link(t.id));
+}
+
+const approve: Op = async (q, u, f) => {
+  const { t, v, role } = await reviewable(q, u, f, ["owner", "forwarded", "intervention"],
+    "Only Creative QA (Shehshadi), Basil, or a reviewer it was forwarded to can approve this creative.");
+  if (t.tamil_self_written && !f.bool("tamil_checked")) throw new UserError("Confirm you checked the self-written Tamil copy before approving.");
+  const qa = role === "owner" ? null : await qaFor(q, t);
+  const note = f.str("note", 1000);
+  await gateLog(q, { task_id: t.id, version_id: v.id, gate_type: "creative", decision: "approved", actor_id: u.id, pending_with: qa, is_intervention: role !== "owner", note });
+  const how = role === "owner" ? "Creative QA" : role === "forwarded" ? "Decided as the reviewer it was forwarded to" : "Management intervention while pending with Creative QA";
+  await log(q, u.id, "task", t.id, `Final approved ${v.label}`, note ? `${how}. ${note}` : how);
+  await finalApprove(q, u, t);
+  if (qa && qa !== u.id) await notify(q, qa, "Intervention", `${u.full_name} approved ${v.label} while it was with you: ${t.title}`, link(t.id));
+  return { message: role === "intervention" ? "Approved through management intervention. Publishing is unlocked" : "Final approved. Publishing is unlocked" };
 };
 
 const requestChanges: Op = async (q, u, f) => {
-  const { t, v } = await reviewable(q, u, f);
-  const tag = f.oneOf("reason_tag", "Reason", C.REASON_TAGS);
+  const { t, v, role } = await reviewable(q, u, f, ["owner", "forwarded"],
+    "Only Creative QA (Shehshadi), or a reviewer it was forwarded to, can send a creative back.");
+  const tag = f.oneOf("reject_reason_tag", "Reason", C.GATE2_REASONS);
   const note = f.req("note", "A note explaining the change", 2000);
-  await q(`INSERT INTO approvals (task_id, version_id, tier_level, decision, approver_id, reason_tag, note) VALUES ($1,$2,$3,'Changes requested',$4,$5,$6)`,
-    [t.id, v.id, u.approval_tier, u.id, tag, note]);
+  const qa = role === "owner" ? null : await qaFor(q, t);
+  await gateLog(q, { task_id: t.id, version_id: v.id, gate_type: "creative", decision: "rejected", reject_reason_tag: tag, actor_id: u.id, pending_with: qa, is_intervention: role !== "owner", note });
   await log(q, u.id, "task", t.id, "Changes requested", `${tag}: ${note}`);
   await relockApproval(q, t.id);
   const p = await project(q, t.project_id);
-  const [c] = tag === "Copy" ? await q(`SELECT * FROM tasks WHERE project_id=$1 AND stage_type='copy'`, [p.id]) : [];
-  // Copy problems go back to the writer; the creative reopens by itself once the copy is ready again.
-  await q(`UPDATE tasks SET status=$2, approval_tier=NULL, tier_since=NULL, revision_count=revision_count+1 WHERE id=$1`,
+  const [c] = tag === "Copy Fix" ? await q(`SELECT * FROM tasks WHERE project_id=$1 AND stage_type='copy'`, [p.id]) : [];
+  // CF-2: copy problems go back to the writer; the creative reopens by itself once the copy is ready again.
+  await q(`UPDATE tasks SET status=$2, gate=NULL, gate_since=NULL, forwarded_to='{}', revision_count=revision_count+1 WHERE id=$1`,
     [t.id, c ? "locked" : "changes_requested"]);
   if (c) {
     // Stages between copy and this creative (a video's shoot) are already done, so hang the unlock off the copy.
@@ -292,9 +443,74 @@ const requestChanges: Op = async (q, u, f) => {
     await log(q, u.id, "task", c.id, "Changes requested", note);
     await sendBack(q, c.id, "ChangesNeeded", `Copy changes requested: ${c.title}`);
   }
-  await notify(q, t.assigned_to, "ChangesNeeded", c ? `On hold for new copy: ${t.title}` : `Changes requested: ${t.title}`, link(t.id));
-  if (tag === "Brief") await notify(q, p.created_by, "ChangesNeeded", `Brief needs a fix: ${p.name}`, `/projects/${p.id}`);
+  await notify(q, t.assigned_to, "ChangesNeeded", c ? `On hold for new copy: ${t.title}` : `Changes requested (${tag}): ${t.title}`, link(t.id));
   return { message: c ? "Sent back to the writer" : "Sent back for changes" };
+};
+
+/** People who can receive a forwarded approval: Basil (scope approver), Mishal Sir (executive override), or both. */
+async function reviewersFor(q: Q, t: Row, to: string) {
+  const ids = [
+    ...(to !== "executive" ? await withCap(q, "can_scope_approve", t.branch_id) : []),
+    ...(to !== "scope" ? await withCap(q, "can_override", t.branch_id) : []),
+  ];
+  return [...new Map(ids.map((x) => [x.id, x])).values()];
+}
+async function refer(q: Q, u: User, t: Row, v: Row, kind: "forward" | "escalate", to: User[], reason: string) {
+  const ids = to.map((x) => x.id), names = to.map((x) => x.full_name).join(" and ");
+  await q(`INSERT INTO gate_referrals (task_id, version_id, kind, from_user_id, to_user_ids, reason) VALUES ($1,$2,$3,$4,$5,$6)`,
+    [t.id, v.id, kind, u.id, ids, reason]);
+  await q(`UPDATE tasks SET forwarded_to=ARRAY(SELECT DISTINCT x FROM unnest(forwarded_to || $2::int[]) x ORDER BY x) WHERE id=$1`, [t.id, ids]);
+  await log(q, u.id, "task", t.id, kind === "forward" ? "Forwarded for review" : "Escalated", `${v.label} to ${names}: ${reason}`);
+  await notifyMany(q, ids, "Forwarded", `${u.full_name} ${kind === "forward" ? "forwarded" : "escalated"} ${v.label} for your review: ${t.title}`, link(t.id));
+  return names;
+}
+
+/** 13.1: Shehshadi asks for management review. Gate 2 stays hers; the item is shown as forwarded with its reviewers. */
+const forwardApproval: Op = async (q, u, f) => {
+  const { t, v } = await reviewable(q, u, f, ["owner"], "Only Creative QA (Shehshadi) can forward an approval for review.");
+  const to = f.oneOf("forward_to", "Send to", ["scope", "executive", "both"] as const);
+  const reason = f.req("reason", "A reason or context note", 2000);
+  const people = (await reviewersFor(q, t, to)).filter((x) => x.id !== u.id && !t.forwarded_to.includes(x.id));
+  if (!people.length) throw new UserError(t.forwarded_to.length ? "It is already with them." : "Nobody in that role can open this branch.");
+  const names = await refer(q, u, t, v, "forward", people, reason);
+  return { message: `Forwarded to ${names}. You can still decide it yourself` };
+};
+
+/** 13.2: Basil, holding an approval forwarded to him, passes it up to Mishal Sir. */
+const escalateApproval: Op = async (q, u, f) => {
+  const { t, v } = await reviewable(q, u, f, ["forwarded"], "Only a reviewer the approval was forwarded to can escalate it.");
+  if (!u.can_scope_approve) throw new Denied("Only Basil can escalate a forwarded approval to Mishal Sir.");
+  const reason = f.req("reason", "A reason for escalating", 2000);
+  const people = (await reviewersFor(q, t, "executive")).filter((x) => x.id !== u.id && !t.forwarded_to.includes(x.id));
+  if (!people.length) throw new UserError("Mishal Sir already has this approval, or can't open this branch.");
+  const names = await refer(q, u, t, v, "escalate", people, reason);
+  return { message: `Escalated to ${names}` };
+};
+
+/** Mishal Sir's urgent sign-off: passes whichever gate is pending now. Always logged with gate_type override and a reason (CF-4). */
+const overrideGate: Op = async (q, u, f) => {
+  if (!u.can_override) throw new Denied("Only Mishal Sir can use the urgent override.");
+  const t = await lockTask(q, u, f.int("task_id", "Task"));
+  const reason = f.req("reason", "A reason for the urgent override", 500);
+  if (t.status === "pending_go_ahead") {
+    const [basil] = await withCap(q, "can_scope_approve", t.branch_id);
+    await gateLog(q, { task_id: t.id, gate_type: "override", overridden_gate: "scope", decision: "approved", actor_id: u.id, pending_with: basil?.id ?? null, note: reason });
+    await log(q, u.id, "task", t.id, "Urgent override", `Gate 1 go-ahead. ${reason}`);
+    await passScope(q, u, t);
+    if (basil) await notify(q, basil.id, "Override", `Mishal Sir gave the go-ahead by override: ${t.title}`, link(t.id));
+    return { message: "Go-ahead given by urgent override" };
+  }
+  if (t.status === "pending_approval" && t.gate === "creative") {
+    const v = await latestVersion(q, t.id);
+    if (v.id !== f.int("version_id", "Version")) throw new UserError("A newer version was submitted. Refresh to see it before deciding.");
+    const qa = await qaFor(q, t);
+    await gateLog(q, { task_id: t.id, version_id: v.id, gate_type: "override", overridden_gate: "creative", decision: "approved", actor_id: u.id, pending_with: qa, note: reason });
+    await log(q, u.id, "task", t.id, "Urgent override", `Creative QA for ${v.label}. ${reason}`);
+    await finalApprove(q, u, t);
+    if (qa) await notify(q, qa, "Override", `Mishal Sir signed off ${v.label} by override: ${t.title}`, link(t.id));
+    return { message: "Final approved by urgent override. Publishing is unlocked" };
+  }
+  throw new UserError(await alreadyDecided(q, t));
 };
 
 const reopenCreative: Op = async (q, u, f) => {
@@ -303,16 +519,62 @@ const reopenCreative: Op = async (q, u, f) => {
   if (!C.CREATIVE.includes(t.stage_type) || t.status !== "completed") throw new UserError("Only an approved creative can be reopened.");
   const reason = f.req("reason", "Reason", 500);
   const [a] = await q(`SELECT id FROM tasks WHERE predecessor_id=$1 AND stage_type='approval'`, [t.id]);
-  const out = await q(`SELECT status FROM tasks WHERE predecessor_id=$1`, [a.id]);
+  const out = a ? await q(`SELECT status FROM tasks WHERE predecessor_id=$1`, [a.id]) : [];
   if (out.some((x) => x.status === "completed")) throw new UserError("This creative is already published, so it can't be reopened.");
-  await q(`UPDATE tasks SET status='locked' WHERE predecessor_id=$1`, [a.id]);
+  if (a) await q(`UPDATE tasks SET status='locked' WHERE predecessor_id=$1`, [a.id]);
   await relockApproval(q, t.id);
-  const v = await latestVersion(q, t.id);
-  await q(`INSERT INTO approvals (task_id, version_id, tier_level, decision, approver_id, note) VALUES ($1,$2,$3,'Revoked',$4,$5)`,
-    [t.id, v.id, u.approval_tier, u.id, reason]);
+  await q(`UPDATE tasks SET final_approved_at=NULL WHERE id=$1`, [t.id]);
   await log(q, u.id, "task", t.id, "Approval revoked", reason);
   await sendBack(q, t.id, "ChangesNeeded", `Reopened for changes: ${t.title}`);
-  return { message: "Reopened. It needs approval again" };
+  return { message: "Reopened. It needs Creative QA again" };
+};
+
+// ---------- spot-check and comments ----------
+/** Section 5: an informational flag for Basil (CF-3). It never blocks a gate or publishing. */
+const setSpotCheck: Op = async (q, u, f) => {
+  const t = await lockTask(q, u, f.int("task_id", "Task"));
+  if (t.created_by_user_id !== u.id && u.approval_tier < 1) throw new Denied("Only the creator or a lead can flag work for Basil's spot-check.");
+  const on = f.bool("spot_check_flag");
+  await q(`UPDATE tasks SET spot_check_flag=$2 WHERE ${t.project_id ? "project_id" : "id"}=$1`, [t.project_id ?? t.id, on]);
+  await log(q, u.id, "task", t.id, on ? "Flagged for Basil's spot-check" : "Spot-check flag removed");
+  if (on) await tellSpotCheck(q, u, t.branch_id, t.title, link(t.id));
+  return { message: on ? "Flagged for Basil's spot-check" : "Spot-check flag removed" };
+};
+
+async function tellSpotCheck(q: Q, u: User, branchId: number, title: string, to: string) {
+  await q(`INSERT INTO notifications (user_id, trigger_type, message, link)
+           SELECT id, 'SpotCheck', $3, $4 FROM users WHERE can_scope_approve AND is_active AND id<>$2 AND (branch_ids IS NULL OR $1=ANY(branch_ids))`,
+    [branchId, u.id, `Flagged for your spot-check: ${title}`, to]);
+}
+
+/** Shehshadi, Basil and Mishal Sir (and other leads) start discussions; anyone who can open the task may reply. */
+export const canStartDiscussion = (u: User) => u.approval_tier >= 1 || isApprover(u);
+
+const addComment: Op = async (q, u, f) => {
+  const [t] = await q(`SELECT * FROM tasks WHERE id=$1`, [f.int("task_id", "Task")]);
+  if (!t || t.stage_type === "parent") throw new UserError("This task no longer exists.");
+  needBranch(u, t.branch_id);
+  const parentId = f.optInt("parent_comment_id", "Comment");
+  let root: Row | null = null;
+  if (parentId) {
+    const [c] = await q(`SELECT * FROM task_comments WHERE id=$1 AND task_id=$2`, [parentId, t.id]);
+    if (!c) throw new UserError("That comment isn't on this task.");
+    // One level of threading: a reply to a reply joins the same thread.
+    root = c.parent_comment_id ? (await q(`SELECT * FROM task_comments WHERE id=$1`, [c.parent_comment_id]))[0] : c;
+  } else if (!canStartDiscussion(u)) throw new Denied("Only Shehshadi, Basil and Mishal Sir can start a discussion. You can reply to one.");
+  const text = f.req("comment_text", "Comment", 5000);
+  const refers = f.str("refers_to") ? f.oneOf("refers_to", "Refers to", Object.keys(C.COMMENT_REFERS)) : null;
+  // Feedback on a creative stays tied to the exact version it was written about.
+  const v = C.CREATIVE.includes(t.stage_type) ? await latestVersion(q, t.id) : null;
+  const [c] = await q(
+    `INSERT INTO task_comments (task_id, parent_comment_id, author_user_id, comment_text, refers_to, version_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+    [t.id, root?.id ?? null, u.id, text, refers, v?.id ?? null]);
+  await log(q, u.id, "task", t.id, root ? "Replied to a comment" : "Commented", text.length > 160 ? `${text.slice(0, 160)}…` : text);
+  const thread = root ? (await q(`SELECT DISTINCT author_user_id id FROM task_comments WHERE id=$1 OR parent_comment_id=$1`, [root.id])).map((r) => r.id) : [];
+  const reviewers = t.gate === "creative" ? (await withCap(q, "can_creative_approve", t.branch_id)).map((x) => x.id) : [];
+  const to = [t.assigned_to, t.created_by_user_id, ...thread, ...reviewers, ...(t.forwarded_to ?? [])].filter((x) => x && x !== u.id);
+  await notifyMany(q, to, "Comment", `${u.full_name} ${root ? "replied" : "commented"} on ${t.title}`, `${link(t.id)}#c${c.id}`);
+  return { message: root ? "Reply posted" : "Comment posted" };
 };
 
 // ---------- publishing proof ----------
@@ -448,14 +710,14 @@ const completeShoot: Op = async (q, u, f) => {
 // ---------- ownership, dates, priority ----------
 async function moveTask(q: Q, u: User, t: Row, to: User, reason: string) {
   if (t.status === "completed") throw new UserError("Completed tasks can't be reassigned.");
-  if (t.stage_type === "approval" || t.stage_type === "parent") throw new UserError("This step is managed automatically.");
+  if (C.AUTOMATIC.includes(t.stage_type)) throw new UserError("This step is managed automatically.");
   if (t.assigned_to === to.id) throw new UserError(`${to.full_name} already has this task.`);
   await noRunningTimer(q, t.id);
   const [prev] = await q(`SELECT full_name FROM users WHERE id=$1`, [t.assigned_to]);
   await q(`UPDATE tasks SET assigned_to=$2, focus_date=NULL WHERE id=$1`, [t.id, to.id]);
   await q(`UPDATE shoot_logs SET shooter_id=$2 WHERE task_id=$1 AND status='scheduled'`, [t.id, to.id]);
   await log(q, u.id, "task", t.id, "Reassigned", reason, { owner: prev?.full_name ?? null }, { owner: to.full_name });
-  if (t.status !== "locked") await notify(q, to.id, "Assigned", `Assigned to you: ${t.title}`, link(t.id));
+  if (!["locked", "pending_go_ahead", "rejected"].includes(t.status)) await notify(q, to.id, "Assigned", `Assigned to you: ${t.title}`, link(t.id));
 }
 const reassign: Op = async (q, u, f) => {
   needTier(u, 2, "reassign tasks");
@@ -485,6 +747,7 @@ const handOver: Op = async (q, u, f) => {
 const setDue: Op = async (q, u, f) => {
   needTier(u, 1, "change due dates");
   const t = await lockTask(q, u, f.int("task_id", "Task"));
+  if (t.status === "completed") throw new UserError("This task is completed, so its due date can't change.");
   const due = f.ist("due_at", "Due date");
   await q(`UPDATE tasks SET due_at=$2 WHERE id=$1`, [t.id, due]);
   await log(q, u.id, "task", t.id, "Due date changed", "", { due_at: t.due_at }, { due_at: due });
@@ -505,9 +768,7 @@ const requestPriority: Op = async (q, u, f) => {
   const t = await lockTask(q, u, f.int("task_id", "Task"));
   const value = f.oneOf("priority", "Priority", C.PRIORITIES), reason = f.req("reason", "Reason", 500);
   await log(q, u.id, "task", t.id, "Priority change requested", reason, { priority: t.priority }, { requested: value });
-  for (const tier of [2, 3])
-    for (const h of await byTier(q, tier, t.branch_id))
-      await notify(q, h.id, "PriorityRequest", `${u.full_name} asks for ${value} on ${t.title}: ${reason}`, link(t.id));
+  await notifyTier(q, [2, 3], t.branch_id, "PriorityRequest", `${u.full_name} asks for ${value} on ${t.title}: ${reason}`, link(t.id));
   return { message: "Request sent. The priority hasn't changed" };
 };
 
@@ -531,18 +792,22 @@ const setFocus: Op = async (q, u, f) => {
 
 const toggleLeave: Op = async (q, u, f) => {
   const id = f.optInt("user_id", "Team member") ?? u.id;
-  if (id !== u.id) needTier(u, 2, "change someone else's leave");
+  if (id !== u.id) {
+    needTier(u, 2, "change someone else's leave");
+    const [target] = await q(`SELECT approval_tier FROM users WHERE id=$1`, [id]);
+    if (target && !canManage(u, target)) throw new Denied("Only Mishal Sir can change this person's leave.");
+  }
   const [r] = await q(`UPDATE users SET is_on_leave = NOT is_on_leave WHERE id=$1 RETURNING full_name, is_on_leave`, [id]);
   if (!r) throw new UserError("Choose a valid team member.");
   await log(q, u.id, "user", id, r.is_on_leave ? "Leave started" : "Back from leave");
   if (!r.is_on_leave) return { message: "Marked as available" };
   const [{ n }] = await q(
-    `SELECT count(*)::int n FROM tasks WHERE assigned_to=$1 AND status NOT IN ('completed','locked') AND stage_type NOT IN ('parent','approval')`, [id]);
-  if (n) for (const h of await byTier(q, 2)) await notify(q, h.id, "Leave", `${r.full_name} is on leave with ${n} open task${n > 1 ? "s" : ""}`, `/team/${id}`);
+    `SELECT count(*)::int n FROM tasks WHERE assigned_to=$1 AND status NOT IN ('completed','locked','rejected') AND stage_type <> ALL($2::text[])`, [id, C.AUTOMATIC]);
+  if (n) await notifyTier(q, [2], null, "Leave", `${r.full_name} is on leave with ${n} open task${n > 1 ? "s" : ""}`, `/team/${id}`);
   return { message: "Marked as on leave", redirect: n ? `/team/${id}` : undefined };
 };
 
-// ---------- projects and one-off tasks ----------
+// ---------- projects and one-off tasks (open to every active team member) ----------
 const readBrief = (f: Input) => ({
   name: f.req("name", "Project name", 200),
   goal: f.req("goal", "Goal", 1000),
@@ -550,42 +815,52 @@ const readBrief = (f: Input) => ({
   insight: f.str("insight", 3000),
   brief_text: f.req("brief_text", "Brief", 10000),
 });
+type Created = Result & { rootId: number };
 
-const createProject: Op = async (q, u, f) => {
-  needTier(u, 1, "create projects");
+async function createProjectCore(q: Q, u: User, f: Input, opts: CreateOpts = {}): Promise<Created> {
   const branch = await activeBranch(q, u, f.int("branch_id", "Branch"));
-  const type = f.oneOf("workflow_type", "Workflow", Object.keys(C.WORKFLOWS));
   const b = readBrief(f);
+  const source = f.oneOf("source_tag", "Source tag", C.TASK_SOURCES);
+  const type = f.oneOf("workflow_type", "Workflow", Object.keys(C.WORKFLOWS));
   const language = f.oneOf("language", "Language", Object.keys(C.LANGS));
   const start = f.date("start_date", "Start date"), end = f.date("end_date", "End date");
   if (end < start) throw new UserError("End date can't be before the start date.");
   const metaAd = type === "campaign" || (type === "video" && f.bool("requires_meta_ad"));
-  // Only Basil and Mishal Sir may waive Mishal Sir's sign-off.
-  const finalSignoff = u.approval_tier < 2 || !f.bool("skip_final_signoff");
+  const spot = f.bool("spot_check_flag");
   const platforms = f.list("platforms");
   const auditId = f.optInt("audit_id", "Audit");
+  const [audit] = auditId ? await q(`SELECT * FROM market_audits WHERE id=$1`, [auditId]) : [];
+  if (auditId && !audit) throw new UserError("The market finding this project was started from no longer exists.");
+  if (audit && audit.branch_id !== branch.id) throw new UserError("The linked market finding belongs to a different branch.");
 
+  // needs_final_signoff is a v5.1 column; Creative QA is now the single sign-off, so it is always false.
   const [p] = await q(
-    `INSERT INTO projects (branch_id,name,workflow_type,goal,offer,insight,brief_text,language,requires_meta_ad,needs_final_signoff,start_date,end_date,created_by,source_audit_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
-    [branch.id, b.name, type, b.goal, b.offer, b.insight, b.brief_text, language, metaAd, finalSignoff, start, end, u.id, auditId]);
-  await log(q, u.id, "project", p.id, "Created");
-  const base = { project_id: p.id, branch_id: branch.id, requires_meta_ad: metaAd };
+    `INSERT INTO projects (branch_id,name,workflow_type,goal,offer,insight,brief_text,language,requires_meta_ad,needs_final_signoff,start_date,end_date,created_by,source_audit_id,source_tag)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14) RETURNING *`,
+    [branch.id, b.name, type, b.goal, b.offer, b.insight, b.brief_text, language, metaAd, start, end, u.id, auditId, source]);
+  await log(q, u.id, "project", p.id, "Created", `Source: ${source}`);
+  const base = { project_id: p.id, branch_id: branch.id, requires_meta_ad: metaAd, source_tag: source, spot_check_flag: spot, template_id: opts.templateId ?? null };
   const parent = await insertTask(q, u, { ...base, stage_key: "parent", stage_type: "parent", step_order: 0, title: b.name, status: "in_progress", assigned_to: u.id });
 
-  const stages = C.stagesFor(type, metaAd);
+  // A posting step whose platforms are all unticked is left out (a poster that doesn't go on Google Business Profile
+  // gets no directory step), but the work must still go live somewhere.
+  const all = C.stagesFor(type, metaAd);
+  const stages = all.filter((s) => !C.PLATFORMS[s.type] || C.PLATFORMS[s.type].some((x) => platforms.includes(x)));
+  if (all.some((s) => C.PUBLISHING.includes(s.type)) && !stages.some((s) => C.PUBLISHING.includes(s.type)))
+    throw new UserError("Pick at least one platform where this goes live.");
   const depth: Record<string, number> = {};
   for (const s of stages) depth[s.key] = s.after ? depth[s.after] + 1 : 1;
   const last = Math.max(...Object.values(depth));
   const DAY = 86_400_000;
   const from = +new Date(`${start}T17:30:00+05:30`), days = (+new Date(end) - +new Date(start)) / DAY;
   const ids: Record<string, number> = {};
-  let briefTask: Row;
+  const [basil] = await withCap(q, "can_scope_approve", branch.id);
+  let briefTask: Row, scopeTask: Row;
   for (const s of stages) {
     const proof = (C.PLATFORMS[s.type] ?? []).filter((x) => platforms.includes(x));
-    if (C.PLATFORMS[s.type] && !proof.length) throw new UserError(`Pick at least one platform for "${s.title}".`);
     let owner: number | null = null;
     if (s.key === "brief") owner = u.id;
+    else if (s.type === "scope") owner = basil?.id ?? null; // shown as the step's owner; the gate itself checks the right
     else if (s.type !== "approval") {
       const picked = f.optInt(`owner_${s.key}`, s.title);
       if (picked) {
@@ -601,29 +876,34 @@ const createProject: Op = async (q, u, f) => {
     });
     ids[s.key] = t.id;
     if (s.key === "brief") briefTask = t;
+    if (s.type === "scope") scopeTask = t;
   }
-  await finish(q, u, briefTask); // the form just submitted is the brief, so step 1 is done
+  await finish(q, u, briefTask!); // the form just submitted is the brief, so step 1 is done
+  const outcome = await openScopeGate(q, u, scopeTask!, opts);
 
-  if (auditId) {
-    const [a] = await q(`SELECT * FROM market_audits WHERE id=$1`, [auditId]);
-    if (!a || a.branch_id !== branch.id) throw new UserError("The linked audit belongs to a different branch.");
-    if (a.linked_task_id) {
-      const t = await lockTask(q, u, a.linked_task_id);
-      if (C.OPEN.includes(t.status)) {
+  if (audit) {
+    if (audit.linked_task_id) {
+      const t = await lockTask(q, u, audit.linked_task_id);
+      if (C.OPEN.includes(t.status) || t.status === "pending_go_ahead") {
         await q(`UPDATE tasks SET output_note=$2 WHERE id=$1`, [t.id, `Launched as project "${b.name}"`]);
         await finish(q, u, t);
       }
     }
   }
-  return { message: "Project created", redirect: `/projects/${p.id}` };
-};
+  if (spot) await tellSpotCheck(q, u, branch.id, b.name, `/projects/${p.id}`);
+  if (!opts.templateId) await saveTemplate(q, u, f, "project", branch.id, b.name, parent.id);
+  const msg = outcome === "pending" ? "Project created. Work starts once Basil gives the go-ahead" : "Project created";
+  return { message: msg, redirect: `/projects/${p.id}`, rootId: parent.id };
+}
+const createProject: Op = (q, u, f) => createProjectCore(q, u, f);
 
+/** CF-1: the creator or a lead edits the brief; refused work is then resubmitted from its Go-ahead step. */
 const editBrief: Op = async (q, u, f) => {
-  needTier(u, 1, "edit briefs");
   const id = f.int("project_id", "Project");
   const [p] = await q(`SELECT * FROM projects WHERE id=$1 FOR UPDATE`, [id]);
   if (!p) throw new UserError("This project no longer exists.");
   needBranch(u, p.branch_id);
+  if (p.created_by !== u.id && u.approval_tier < 1) throw new Denied("Only the person who created this project, or a lead, can edit its brief.");
   if (p.status === "completed") throw new UserError("This project is closed, so its brief can't change.");
   const b = readBrief(f);
   await q(`UPDATE projects SET name=$2, goal=$3, offer=$4, insight=$5, brief_text=$6 WHERE id=$1`, [id, b.name, b.goal, b.offer, b.insight, b.brief_text]);
@@ -636,10 +916,13 @@ const editBrief: Op = async (q, u, f) => {
   return { message: "Brief saved. People working on it have been told" };
 };
 
-const createTask: Op = async (q, u, f) => {
-  needTier(u, 1, "create tasks");
+async function createTaskCore(q: Q, u: User, f: Input, opts: CreateOpts = {}): Promise<Created> {
   const branch = await activeBranch(q, u, f.int("branch_id", "Branch"));
-  const to = await assignee(q, f.int("assigned_to", "Owner"), branch.id);
+  const brief = f.req("instructions", "Brief", 10000);
+  const source = f.oneOf("source_tag", "Source tag", C.TASK_SOURCES);
+  const title = f.req("title", "Task title", 200);
+  const ownerId = f.optInt("assigned_to", "Owner");
+  const to = ownerId ? await assignee(q, ownerId, branch.id) : null;
   const meetingId = f.optInt("meeting_id", "Meeting");
   if (meetingId) {
     const [m] = await q(`SELECT branch_id FROM meetings WHERE id=$1`, [meetingId]);
@@ -647,14 +930,145 @@ const createTask: Op = async (q, u, f) => {
   }
   const priority = f.str("priority");
   if (priority) needTier(u, 2, "set or change task priority");
+  const spot = f.bool("spot_check_flag");
   const t = await insertTask(q, u, {
-    branch_id: branch.id, stage_type: "note", title: f.req("title", "Task", 200), instructions: f.str("instructions"),
-    assigned_to: to.id, status: "ready", due_at: f.ist("due_at", "Due date"), meeting_id: meetingId,
+    branch_id: branch.id, stage_type: "note", title, instructions: brief, source_tag: source, assigned_to: to?.id ?? null,
+    status: "pending_go_ahead", gate: "scope", gate_since: new Date(), due_at: f.ist("due_at", "Due date"), meeting_id: meetingId,
+    spot_check_flag: spot, template_id: opts.templateId ?? null,
   });
   if (priority) await setPriorityOn(q, u, t, f.oneOf("priority", "Priority", C.PRIORITIES), f.req("reason", "A reason for the priority", 500));
-  await notify(q, to.id, "Assigned", `Assigned to you: ${t.title}`, link(t.id));
-  return { message: `Task created for ${to.full_name}` };
+  const outcome = await openScopeGate(q, u, t, opts);
+  if (spot) await tellSpotCheck(q, u, branch.id, title, link(t.id));
+  if (!opts.templateId) await saveTemplate(q, u, f, "task", branch.id, title, t.id);
+  const who = to ? ` for ${to.full_name}` : "";
+  return { message: outcome === "pending" ? `Task created${who}. It starts once Basil gives the go-ahead` : `Task created${who}`, rootId: t.id };
+}
+const createTask: Op = (q, u, f) => createTaskCore(q, u, f);
+
+/** A one-off task's title, brief and source: changeable by its creator or a lead until it is done. */
+const editTask: Op = async (q, u, f) => {
+  const t = await lockTask(q, u, f.int("task_id", "Task"));
+  if (t.project_id) throw new UserError("Project steps follow the project brief. Edit the brief instead.");
+  if (t.created_by_user_id !== u.id && u.approval_tier < 1) throw new Denied("Only the person who created this task, or a lead, can edit it.");
+  if (t.status === "completed") throw new UserError("Completed tasks can't be edited.");
+  const next = { title: f.req("title", "Task title", 200), instructions: f.req("instructions", "Brief", 10000), source_tag: f.oneOf("source_tag", "Source tag", C.TASK_SOURCES) };
+  await q(`UPDATE tasks SET title=$2, instructions=$3, source_tag=$4 WHERE id=$1`, [t.id, next.title, next.instructions, next.source_tag]);
+  await log(q, u.id, "task", t.id, "Brief edited", "", { title: t.title, instructions: t.instructions, source_tag: t.source_tag }, next);
+  if (t.assigned_to && C.OPEN.includes(t.status)) await notify(q, t.assigned_to, "BriefEdited", `Brief changed, check your work: ${next.title}`, link(t.id));
+  return { message: "Task saved" };
 };
+
+// ---------- recurring templates and Auto-Go-Ahead ----------
+/** Fields a template does not replay: dates are worked out for each run, and links to one-time records don't repeat. */
+const REPLAY_SKIP = ["op", "repeat", "run_day", "auto_go_ahead", "due_at", "start_date", "end_date", "audit_id", "meeting_id", "priority", "reason"];
+const addDays = (date: string, n: number) => new Date(+new Date(`${date}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+const daysBetween = (a: string, b: string) => Math.round((+new Date(`${b}T00:00:00Z`) - +new Date(`${a}T00:00:00Z`)) / 86_400_000);
+
+/** Saves the submitted form as a routine when "Repeat" was chosen. The work just created is today's run. */
+async function saveTemplate(q: Q, u: User, f: Input, kind: "task" | "project", branchId: number, title: string, rootId: number) {
+  const freq = f.str("repeat");
+  if (!freq) return;
+  if (!C.FREQUENCIES[freq]) throw new UserError("Choose a valid repeat.");
+  const runDay = freq === "daily" ? null : f.int("run_day", freq === "weekly" ? "Day of the week" : "Day of the month");
+  if (runDay !== null && runDay > (freq === "weekly" ? 7 : 28))
+    throw new UserError(freq === "weekly" ? "Choose a day of the week." : "Choose a day from 1 to 28, so every month has it.");
+  const today = istDate();
+  const payload = f.entries(REPLAY_SKIP);
+  if (kind === "task") {
+    const due = f.ist("due_at", "Due date");
+    payload.__due_days = [String(Math.max(0, daysBetween(today, istDate(due))))];
+    payload.__due_time = [istInput(due).slice(11)];
+  } else payload.__duration_days = [String(daysBetween(f.date("start_date", "Start date"), f.date("end_date", "End date")))];
+  const auto = u.can_scope_approve && f.bool("auto_go_ahead");
+  const [tpl] = await q(
+    `INSERT INTO task_templates (branch_id, kind, title, payload, frequency, run_day, auto_go_ahead, pre_approved_by, pre_approved_at, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+    [branchId, kind, title, JSON.stringify(payload), freq, runDay, auto, auto ? u.id : null, auto ? new Date() : null, u.id]);
+  await q(`INSERT INTO template_runs (template_id, run_date, task_id) VALUES ($1,$2,$3)`, [tpl.id, today, rootId]);
+  await q(`UPDATE tasks SET template_id=$2 WHERE id=$1 OR parent_task_id=$1`, [rootId, tpl.id]);
+  await log(q, u.id, "template", tpl.id, "Created", `${C.FREQUENCIES[freq]}${auto ? ", Auto-Go-Ahead pre-approved" : ""}`);
+}
+
+async function createFromTemplate(q: Q, creator: User, tpl: Row, runDate: string, auto: boolean) {
+  const p = tpl.payload as Record<string, string[]>;
+  const data: Record<string, unknown> = Object.fromEntries(Object.entries(p).filter(([k]) => !k.startsWith("__")));
+  const stamp = ` · ${fmtDate(runDate)}`;
+  if (tpl.kind === "task") {
+    data.title = `${p.title?.[0] ?? tpl.title}${stamp}`;
+    data.due_at = `${addDays(runDate, Number(p.__due_days?.[0] ?? 0))}T${p.__due_time?.[0] ?? "17:30"}`;
+  } else {
+    data.name = `${p.name?.[0] ?? tpl.title}${stamp}`;
+    data.start_date = runDate;
+    data.end_date = addDays(runDate, Number(p.__duration_days?.[0] ?? 0));
+  }
+  const opts = { templateId: tpl.id, autoGoAhead: auto };
+  const made = tpl.kind === "task" ? await createTaskCore(q, creator, Input.from(data), opts) : await createProjectCore(q, creator, Input.from(data), opts);
+  return made.rootId;
+}
+
+/** Section 4: Auto-Go-Ahead is a pre-approval of the routine, recorded with who gave it and when (CF-7). */
+const setAutoGoAhead: Op = async (q, u, f) => {
+  if (!u.can_scope_approve) throw new Denied("Only the scope approver (Basil) can pre-approve a routine for Auto-Go-Ahead.");
+  const [tpl] = await q(`SELECT * FROM task_templates WHERE id=$1 FOR UPDATE`, [f.int("template_id", "Routine")]);
+  if (!tpl) throw new UserError("This routine no longer exists.");
+  needBranch(u, tpl.branch_id);
+  const on = f.bool("auto_go_ahead");
+  await q(`UPDATE task_templates SET auto_go_ahead=$2, pre_approved_by=$3, pre_approved_at=$4 WHERE id=$1`, [tpl.id, on, on ? u.id : null, on ? new Date() : null]);
+  await log(q, u.id, "template", tpl.id, on ? "Auto-Go-Ahead pre-approved" : "Auto-Go-Ahead switched off");
+  return { message: on ? "Pre-approved. Future runs skip the go-ahead wait" : "Auto-Go-Ahead off. Future runs wait for your go-ahead" };
+};
+
+const toggleTemplate: Op = async (q, u, f) => {
+  const [tpl] = await q(`SELECT * FROM task_templates WHERE id=$1 FOR UPDATE`, [f.int("template_id", "Routine")]);
+  if (!tpl) throw new UserError("This routine no longer exists.");
+  needBranch(u, tpl.branch_id);
+  if (tpl.created_by !== u.id && u.approval_tier < 2 && !u.can_scope_approve) throw new Denied("Only the person who set up this routine, or Basil, can pause it.");
+  await q(`UPDATE task_templates SET is_active=NOT is_active, last_error=NULL WHERE id=$1`, [tpl.id]);
+  await log(q, u.id, "template", tpl.id, tpl.is_active ? "Paused" : "Resumed");
+  return { message: tpl.is_active ? "Routine paused" : "Routine resumed" };
+};
+
+/** One run of a routine for one IST day. Claims the day first, so it can never create the work twice. Returns the new root task. */
+export async function runTemplate(q: Q, tpl: Row, day: string): Promise<number | null> {
+  if (!(await q(`INSERT INTO template_runs (template_id, run_date) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING 1`, [tpl.id, day])).length) return null;
+  const [creator] = await q<User>(`SELECT * FROM users WHERE id=$1 AND is_active`, [tpl.created_by]);
+  if (!creator) throw new UserError("The person who set up this routine is no longer active.");
+  // Eligible only while the pre-approval came from someone who still holds the Gate 1 right.
+  const eligible = tpl.auto_go_ahead && (await q(`SELECT 1 FROM users WHERE id=$1 AND is_active AND can_scope_approve`, [tpl.pre_approved_by])).length > 0;
+  const rootId = await createFromTemplate(q, creator, tpl, day, eligible);
+  await q(`UPDATE template_runs SET task_id=$3 WHERE template_id=$1 AND run_date=$2`, [tpl.id, day, rootId]);
+  await q(`UPDATE task_templates SET last_error=NULL WHERE id=$1`, [tpl.id]);
+  return rootId;
+}
+
+/**
+ * Creates today's work for every routine that is due, once per IST day.
+ * shortcut: runs when someone opens a page, so a day nobody signs in is skipped; call it from a scheduler for exact timing.
+ */
+export async function runRecurring(db: Db, today = istDate()) {
+  const due = await db.q(
+    `SELECT t.* FROM task_templates t WHERE t.is_active AND (
+       (t.frequency='daily' AND extract(isodow FROM $1::date) < 7)
+       OR (t.frequency='weekly' AND t.run_day = extract(isodow FROM $1::date))
+       OR (t.frequency='monthly' AND t.run_day = extract(day FROM $1::date)))
+     AND NOT EXISTS (SELECT 1 FROM template_runs r WHERE r.template_id=t.id AND r.run_date=$1::date) ORDER BY t.id`, [today]);
+  for (const tpl of due) {
+    let error = "";
+    try {
+      await db.tx((q) => runTemplate(q, tpl, today));
+    } catch (e) {
+      if (!(e instanceof UserError)) console.error(`Routine ${tpl.id} failed`, e);
+      error = e instanceof UserError ? e.message : "Something went wrong while creating it.";
+    }
+    if (error)
+      await db.tx(async (q) => {
+        if (!(await q(`INSERT INTO template_runs (template_id, run_date, error) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING 1`, [tpl.id, today, error])).length) return;
+        await q(`UPDATE task_templates SET last_error=$2 WHERE id=$1`, [tpl.id, error]);
+        for (const id of new Set([tpl.created_by, ...(await byTier(q, 2, tpl.branch_id)).map((x) => x.id)]))
+          await notify(q, id, "Routine", `Routine "${tpl.title}" couldn't run today: ${error}`, "/routines", `tpl:${tpl.id}:${today}:${id}`);
+      });
+  }
+}
 
 // ---------- meetings ----------
 export const canRunMeeting = (u: User, m: Row) => u.approval_tier >= 1 || m.organizer_id === u.id || m.attendee_ids.includes(u.id);
@@ -711,10 +1125,9 @@ const closeMeeting: Op = async (q, u, f) => {
 
 // ---------- market audits ----------
 export const canAudit = (u: User) => u.role === "analyst" || u.approval_tier >= 1;
-const strategist = async (q: Q, branchId: number) => (await byTier(q, 1, branchId))[0]; // tier 1 is the strategist role
+const strategist = async (q: Q, branchId: number) => (await byTier(q, 1, branchId))[0]; // access level 1 is the strategist role
 async function tellStrategy(q: Q, branchId: number, message: string, to: string) {
-  const ids = new Set([(await strategist(q, branchId))?.id, ...(await byTier(q, 2, branchId)).map((x) => x.id)]);
-  for (const id of ids) await notify(q, id ?? null, "DropOff", message, to);
+  await notifyMany(q, [(await strategist(q, branchId))?.id, ...(await byTier(q, 2, branchId)).map((x) => x.id)], "DropOff", message, to);
 }
 
 const logAudit: Op = async (q, u, f) => {
@@ -745,15 +1158,17 @@ const convertAudit: Op = async (q, u, f) => {
   if (a.linked_task_id) return { message: "Already converted" };
   const s = await strategist(q, a.branch_id);
   const t = await insertTask(q, u, {
-    branch_id: a.branch_id, stage_type: "note", audit_id: a.id, status: "ready", assigned_to: s?.id ?? null,
+    branch_id: a.branch_id, stage_type: "note", audit_id: a.id, status: "pending_go_ahead", gate: "scope", gate_since: new Date(),
+    assigned_to: s?.id ?? null, source_tag: "Market audit",
     title: `Respond to ${a.dropoff.toLowerCase()} drop-off at ${a.branch}`,
     instructions: `${a.source_tag} leads, ${a.leads_checked} checked.\n${a.feedback}${a.suggested_action ? `\n\nSuggested: ${a.suggested_action}` : ""}`,
     due_at: new Date(Date.now() + 86_400_000),
   });
   await q(`UPDATE market_audits SET linked_task_id=$2 WHERE id=$1`, [a.id, t.id]);
   await log(q, u.id, "audit", a.id, "Converted to task");
+  const outcome = await openScopeGate(q, u, t, {});
   await tellStrategy(q, a.branch_id, `Marketing task from a market audit: ${t.title}`, link(t.id));
-  return { message: "Marketing task created" };
+  return { message: outcome === "pending" ? "Marketing task created. It waits for Basil's go-ahead" : "Marketing task created" };
 };
 
 const saveSlot: Op = async (q, u, f) => {
@@ -807,8 +1222,9 @@ const removeAsset: Op = async (q, u, f) => {
 };
 
 const TIER_OF: Record<string, number> = { leader: 3, head: 2, strategist: 1 };
-/** Basil manages everyone below him; only Mishal Sir can touch tier 2 and above. */
+/** Basil manages everyone below him; only Mishal Sir can touch level 2 and above. */
 export const canManage = (u: User, target: Row) => u.approval_tier >= 3 || (u.approval_tier === 2 && target.approval_tier < 2);
+const CAPS = ["can_scope_approve", "can_creative_approve", "can_override"] as const;
 
 const saveUser: Op = async (q, u, f) => {
   needTier(u, 2, "manage the team");
@@ -821,9 +1237,12 @@ const saveUser: Op = async (q, u, f) => {
   const active = f.bool("is_active");
   if (old && id === u.id && (!active || tier !== old.approval_tier)) throw new UserError("You can't deactivate or change the role of your own account.");
   if (old && !active && old.is_active) {
-    const [{ n }] = await q(`SELECT count(*)::int n FROM tasks WHERE assigned_to=$1 AND status<>'completed' AND stage_type NOT IN ('parent','approval')`, [id]);
+    const [{ n }] = await q(`SELECT count(*)::int n FROM tasks WHERE assigned_to=$1 AND status<>'completed' AND stage_type <> ALL($2::text[])`, [id, C.AUTOMATIC]);
     if (n) throw new UserError(`Reassign their ${n} unfinished task${n > 1 ? "s" : ""} before deactivating this account.`);
   }
+  // Gate rights are granted by Mishal Sir only; anyone else saving the account keeps them as they were.
+  const caps = Object.fromEntries(CAPS.map((c) => [c, u.approval_tier >= 3 ? f.bool(c) : Boolean(old?.[c])]));
+  if (old && id === u.id && old.can_override && !caps.can_override) throw new UserError("You can't remove your own override right.");
   const branches = f.bool("all_branches") ? null : f.ints("branch_ids");
   if (branches && !branches.length) throw new UserError("Give access to at least one branch.");
   const username = f.req("username", "Username", 40).toLowerCase();
@@ -836,7 +1255,7 @@ const saveUser: Op = async (q, u, f) => {
   const cols = {
     username, full_name: f.req("full_name", "Name", 100), role_title: f.req("role_title", "Job title", 100), role, approval_tier: tier,
     skills: f.str("skills", 300).split(",").map((s) => s.trim()).filter(Boolean), backup_ids: backups, branch_ids: branches, is_active: active,
-    password_hash: pw ? hashPassword(pw) : old.password_hash, must_change_password: pw ? true : old.must_change_password,
+    password_hash: pw ? hashPassword(pw) : old.password_hash, must_change_password: pw ? true : old.must_change_password, ...caps,
   };
   const names = Object.keys(cols), v = Object.values(cols);
   const [r] = old
@@ -844,7 +1263,8 @@ const saveUser: Op = async (q, u, f) => {
     : await q(`INSERT INTO users (${names.join(",")}) VALUES (${names.map((_, i) => `$${i + 1}`).join(",")}) RETURNING id`, v);
   if (pw || !active) await q(`DELETE FROM sessions WHERE user_id=$1`, [r.id]);
   await log(q, u.id, "user", r.id, old ? "Account edited" : "Account created", pw ? "Temporary password set" : "",
-    old && { role: old.role, active: old.is_active, branches: old.branch_ids, backups: old.backup_ids }, { role, active, branches, backups });
+    old && { role: old.role, active: old.is_active, branches: old.branch_ids, backups: old.backup_ids, ...Object.fromEntries(CAPS.map((c) => [c, old[c]])) },
+    { role, active, branches, backups, ...caps });
   return { message: "Account saved", redirect: old ? undefined : `/team/${r.id}` };
 };
 
@@ -866,37 +1286,42 @@ const markRead: Op = async (q, u, f) => {
 };
 
 export const OPS = {
-  startTask, blockTask, unblockTask, saveCopy, copyReady, submitVersion, approve, requestChanges, reopenCreative, completeTask, correctProof,
+  startTask, blockTask, unblockTask, saveCopy, copyReady, submitVersion,
+  goAhead, rejectScope, resubmitScope, approve, requestChanges, forwardApproval, escalateApproval, overrideGate, reopenCreative,
+  setSpotCheck, addComment, completeTask, correctProof,
   scheduleShoot, startShoot, stopShoot, enterShootTime, completeShoot, reassign, handOver, setDue, setPriority, requestPriority, setFocus,
-  toggleLeave, createProject, editBrief, createTask, createMeeting, saveMeeting, closeMeeting, logAudit, convertAudit, saveSlot,
+  toggleLeave, createProject, editBrief, createTask, editTask, setAutoGoAhead, toggleTemplate,
+  createMeeting, saveMeeting, closeMeeting, logAudit, convertAudit, saveSlot,
   saveBranch, addAsset, removeAsset, saveUser, changePassword, markRead,
 } satisfies Record<string, Op>;
 export type OpName = keyof typeof OPS;
 
 // ---------- time-based alerts ----------
-/** Tier 1 load today: creatives waiting + creatives decided + meetings. $1 = today in IST. */
+/** Creative QA load today: creatives waiting + creatives decided + meetings. $1 = today in IST. */
 export const LEAD_LOAD = `
   SELECT u.id, u.full_name,
-    (SELECT count(*) FROM tasks t WHERE t.approval_tier=1 AND t.status='pending_approval' AND (u.branch_ids IS NULL OR t.branch_id=ANY(u.branch_ids)))::int
-    + (SELECT count(*) FROM approvals a WHERE a.approver_id=u.id AND (a.decided_at AT TIME ZONE 'Asia/Kolkata')::date=$1::text::date)::int
+    (SELECT count(*) FROM tasks t WHERE t.gate='creative' AND (u.branch_ids IS NULL OR t.branch_id=ANY(u.branch_ids)))::int
+    + (SELECT count(*) FROM gate_logs g WHERE g.actor_id=u.id AND g.gate_type='creative' AND g.decided_at_ist::date=$1::text::date)::int
     + (SELECT count(*) FROM meetings m WHERE (m.organizer_id=u.id OR u.id=ANY(m.attendee_ids)) AND (m.planned_at AT TIME ZONE 'Asia/Kolkata')::date=$1::text::date)::int AS load
-  FROM users u WHERE u.approval_tier=1 AND u.is_active`;
+  FROM users u WHERE u.can_creative_approve AND u.is_active`;
 
 /**
  * Raises SLA and overload alerts, once each.
  * shortcut: runs when someone opens a page, so an alert waits for the next visit; call it from a scheduler once push/WhatsApp is added.
  */
 export async function sweepAlerts(q: Q) {
+  // A gate waiting too long alerts its own approver, and Basil for both gates.
   await q(
     `INSERT INTO notifications (user_id, trigger_type, message, link, dedupe_key)
-     SELECT u.id, 'SLABreach', 'Waiting over ${C.SLA_HOURS} hours for approval: ' || t.title, '/tasks/' || t.id,
-            'sla:' || t.id || ':' || extract(epoch FROM t.tier_since)::bigint || ':' || u.id
-     FROM tasks t JOIN users u ON u.is_active AND u.approval_tier IN (t.approval_tier, 2) AND (u.branch_ids IS NULL OR t.branch_id=ANY(u.branch_ids))
-     WHERE t.status='pending_approval' AND t.approval_tier IN (1,2) AND t.tier_since < now() - interval '${C.SLA_HOURS} hours'
+     SELECT u.id, 'SLABreach', 'Waiting over ${C.SLA_HOURS} hours for ' || CASE t.gate WHEN 'scope' THEN 'go-ahead' ELSE 'Creative QA' END || ': ' || t.title,
+            '/tasks/' || t.id, 'sla:' || t.id || ':' || extract(epoch FROM t.gate_since)::bigint || ':' || u.id
+     FROM tasks t JOIN users u ON u.is_active AND (u.can_scope_approve OR (t.gate='creative' AND u.can_creative_approve))
+       AND (u.branch_ids IS NULL OR t.branch_id=ANY(u.branch_ids))
+     WHERE t.gate IS NOT NULL AND t.gate_since < now() - interval '${C.SLA_HOURS} hours'
      ON CONFLICT (dedupe_key) DO NOTHING`);
   await q(
     `INSERT INTO notifications (user_id, trigger_type, message, link, dedupe_key)
-     SELECT h.id, 'Overload', s.full_name || ' has ' || s.load || ' approvals and meetings today (cap ${C.DAILY_CAP})', '/control',
+     SELECT h.id, 'Overload', s.full_name || ' has ' || s.load || ' Creative QA items and meetings today (cap ${C.DAILY_CAP})', '/control',
             'load:' || s.id || ':' || $1::text || ':' || h.id
      FROM (${LEAD_LOAD}) s JOIN users h ON h.approval_tier=2 AND h.is_active
      WHERE s.load > ${C.DAILY_CAP} ON CONFLICT (dedupe_key) DO NOTHING`, [istDate()]);

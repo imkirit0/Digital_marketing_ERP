@@ -178,6 +178,8 @@
   .s-changes_requested { color: #8f3c00; background: #ffe3cc; }
   .s-in_progress { color: #fff; background: var(--blue); }
   .s-pending_approval { color: #6b4e00; background: #ffefb8; }
+  .s-pending_go_ahead { color: #5a3d8a; background: #ece3fa; }
+  .s-rejected { color: #5b6472; background: #e9ebee; text-decoration: line-through; }
   .s-completed { color: #1c5e2c; background: #d8f0dd; }
   .s-blocked { color: #96190f; background: #fbdcd9; }
   .prio { position: relative; font-size: 0.8125rem; white-space: nowrap; color: var(--soft); }
@@ -258,6 +260,23 @@
   .chain .no { border-color: #e0701a; background: #fff3ea; }
   .chain .skip { border-top-style: dashed; border-color: var(--edge); }
   .chain .skip b { text-decoration: line-through; font-weight: 400; }
+  .trail { display: grid; gap: 0.5rem; }
+  .trail li { border-left: 4px solid var(--line); padding: 0.35rem 0.85rem; border-radius: 4px; }
+  .trail b, .trail span, .trail time { display: block; }
+  .trail span, .trail time { font-size: 0.8125rem; color: var(--soft); }
+  .trail .ok { border-color: #28a745; }
+  .trail .wait { border-color: #f0b400; background: #fff9e3; }
+  .trail .no { border-color: #e0701a; background: #fff3ea; }
+  .trail .skip { border-color: #7a4fc4; background: #f5f0fd; }
+  .spin { display: inline-block; width: 0.85em; height: 0.85em; margin-right: 0.45em; vertical-align: -0.1em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .btn[aria-busy="true"] { cursor: progress; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .thread { border-top: 1px solid var(--line); padding: 0.75rem 0; }
+  .thread:first-child { border-top: 0; padding-top: 0; }
+  .thread .replies { margin: 0.5rem 0 0 1.25rem; padding-left: 0.85rem; border-left: 2px solid var(--line); display: grid; gap: 0.5rem; }
+  .comment .who { font-size: 0.875rem; }
+  .comment .who time, .comment .who small { color: var(--soft); margin-left: 0.35rem; }
 
   /* kanban */
   .board { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(15rem, 1fr); gap: 0.75rem; overflow-x: auto; padding-bottom: 0.75rem; margin-bottom: 1rem; }

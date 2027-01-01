@@ -1,9 +1,9 @@
 import Link from "next/link";
-import { QuickApprove } from "@/components/quick-approve";
-import { Empty, Head, Section } from "@/components/ui";
+import { GateCard } from "@/components/gate-card";
+import { Empty, Head, Section, TaskList } from "@/components/ui";
 import { branchScope, requireUser } from "@/lib/auth";
 import { q } from "@/lib/db";
-import { approvalQueue, audits, controlKpis, monthlyReport, slotNotes } from "@/lib/queries";
+import { audits, branchHealth, controlKpis, gateQueue, monthlyReport, slotNotes } from "@/lib/queries";
 import { fmtDate, hours, istDate, greeting } from "@/lib/time";
 
 export default async function Executive() {
@@ -11,21 +11,31 @@ export default async function Executive() {
   const { scope } = await branchScope(u);
   const today = istDate(), month = today.slice(0, 7);
   const [queue, report, found, notes, k, health] = await Promise.all([
-    approvalQueue(q, 3, scope), monthlyReport(q, { month, branches: scope, employee: null }), audits(q, scope, `${month}-01`, today), slotNotes(q, today), controlKpis(q, scope),
-    q(`SELECT b.id, b.name, (count(t.id) FILTER (WHERE t.status NOT IN ('completed','locked')))::int AS open,
-         (count(t.id) FILTER (WHERE t.status NOT IN ('completed','locked') AND t.due_at<now()))::int AS overdue
-       FROM branches b LEFT JOIN tasks t ON t.branch_id=b.id AND t.stage_type NOT IN ('parent','approval')
-       WHERE b.is_active AND ($1::int[] IS NULL OR b.id=ANY($1)) GROUP BY b.id ORDER BY overdue DESC, b.name`, [scope]),
+    gateQueue(q, scope), monthlyReport(q, { month, branches: scope, employee: null }), audits(q, scope, `${month}-01`, today), slotNotes(q, today), controlKpis(q, scope),
+    branchHealth(q, scope),
   ]);
   const reasons = Object.entries(Object.groupBy(found, (a) => a.dropoff)).map(([r, list]) => ({ r, n: list!.length, leads: list!.reduce((s, a) => s + a.leads_checked, 0) })).sort((a, b) => b.n - a.n);
   const top = Math.max(1, ...reasons.map((r) => r.n));
   const link = `/reports?month=${month}`;
+  const forwarded = queue.filter((t) => t.forwarded_to.includes(u.id));
+  const pending = queue.filter((t) => !t.forwarded_to.includes(u.id));
 
   return (
     <>
-      <Head title={`${greeting()}, ${u.full_name}`} sub={`${fmtDate(new Date())} · Executive view`} />
-      <Section title="For your sign-off" count={queue.length}>
-        {queue.length ? queue.map((t) => <QuickApprove key={t.id} task={t} user={u} />) : <Empty>Nothing needs your sign-off.</Empty>}
+      <Head title={`${greeting()}, ${u.full_name}`} sub={`${fmtDate(new Date())} · Executive view (read-only)`} />
+      <p className="muted mb-5">Routine approvals run without you: Basil gives the go-ahead (Gate 1) and Shehshadi signs off creatives (Gate 2). You see work here when it is forwarded or escalated to you, and you can use the urgent override when something can&apos;t wait.</p>
+      {forwarded.length > 0 && (
+        <Section title="Forwarded or escalated to you" count={forwarded.length}>{forwarded.map((t) => <GateCard key={t.id} task={t} user={u} />)}</Section>
+      )}
+      <div className="kpis">
+        <Link href="/approvals" className={`kpi ${k.scope ? "" : "zero"}`}><b>{k.scope}</b>Awaiting go-ahead</Link>
+        <Link href="/approvals" className={`kpi ${k.creative ? "" : "zero"}`}><b>{k.creative}</b>In Creative QA</Link>
+        <Link href="/approvals" className={`kpi ${k.sla ? "hot" : "zero"}`}><b>{k.sla}</b>Waiting over 24 h</Link>
+        <Link href="/approvals" className={`kpi ${k.overrides ? "" : "zero"}`}><b>{k.overrides}</b>Your overrides (30 days)</Link>
+      </div>
+      <Section title="Pending at a gate" count={pending.length}>
+        <TaskList tasks={pending} empty="Nothing is waiting at a gate." />
+        {pending.length > 0 && <p className="split"><Link href="/approvals">Open approvals to use the urgent override</Link></p>}
       </Section>
       <div className="kpis">
         <Link href={link} className="kpi"><b>{report.published.length}</b>Published this month</Link>
