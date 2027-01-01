@@ -3,8 +3,8 @@ import { cache } from "react";
 import { createHash, randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { q } from "./db";
-import { canSeeBranch, sweepAlerts, type User } from "./services";
+import { getDb, q } from "./db";
+import { canSeeBranch, runRecurring, sweepAlerts, type User } from "./services";
 import type { Scope } from "./queries";
 
 const COOKIE = "session";
@@ -16,15 +16,33 @@ export const currentUser = cache(async (): Promise<User | null> => {
   const token = (await cookies()).get(COOKIE)?.value;
   if (!token) return null;
   const [u] = await q<User>(
-    `SELECT u.id, username, full_name, role_title, role, approval_tier, skills, backup_ids, branch_ids, is_on_leave, is_active, must_change_password
+    `SELECT u.id, username, full_name, role_title, role, approval_tier, skills, backup_ids, branch_ids, is_on_leave, is_active, must_change_password,
+       can_scope_approve, can_creative_approve, can_override
      FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.is_active`, [hash(token)]);
   return u ?? null;
 });
 
-/** Temporary passwords must be replaced before anything else. Relaxed in local development so all 12 logins can be tried quickly. */
+/** Temporary passwords must be replaced before anything else. Relaxed in local development so all 14 logins can be tried quickly. */
 export const mustChangePassword = (u: User) => u.must_change_password && process.env.NODE_ENV === "production";
 
-const sweep = cache(() => sweepAlerts(q));
+/**
+ * Today's routine work, then time-based alerts. Both work in whole days or hours, so checking at most once a minute
+ * per server is enough, and saves those round trips on every other page and click.
+ */
+const SWEEP_EVERY_MS = 60_000;
+const timer = globalThis as unknown as { __lastSweep?: number };
+const sweep = cache(async () => {
+  if (Date.now() - (timer.__lastSweep ?? 0) < SWEEP_EVERY_MS) return;
+  timer.__lastSweep = Date.now();
+  const db = await getDb();
+  try {
+    await runRecurring(db);
+    await sweepAlerts(db.q);
+  } catch (e) {
+    timer.__lastSweep = 0; // try again on the next request
+    throw e;
+  }
+});
 
 /** Every page calls this. Layouts don't re-run on navigation, so they can't be the guard. */
 export async function requireUser(minTier = 0, opts: { passwordPage?: boolean } = {}): Promise<User> {
@@ -60,4 +78,5 @@ export const setBranchCookie = async (id: string) => {
 export const visibleBranches = (u: User) =>
   q(`SELECT * FROM branches WHERE ($1::int[] IS NULL OR id=ANY($1)) ORDER BY is_active DESC, name`, [u.branch_ids]);
 export const activeUsers = () =>
-  q(`SELECT id, full_name, role, role_title, approval_tier, branch_ids, is_on_leave, backup_ids FROM users WHERE is_active ORDER BY id`);
+  q(`SELECT id, full_name, role, role_title, approval_tier, branch_ids, is_on_leave, backup_ids, can_scope_approve, can_creative_approve, can_override
+     FROM users WHERE is_active ORDER BY id`);

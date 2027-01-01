@@ -36,13 +36,15 @@ export default async function Meeting({ params }: { params: Promise<{ id: string
           </Section>
           <Section title="Action items" count={actions.length}>
             <TaskList tasks={actions} empty="No action items yet." />
-            {u.approval_tier >= 1 && m.branch_active && (
-              <Form op="createTask" reset hidden={{ meeting_id: id, branch_id: m.branch_id }} className="stack split">
+            {m.branch_active && (
+              <Form op="createTask" reset hidden={{ meeting_id: id, branch_id: m.branch_id, source_tag: "Meeting action" }} className="stack split">
                 <label className="field">New action item<input className="input" name="title" /></label>
+                <label className="field">Brief<textarea className="input" name="instructions" rows={2} placeholder="What was agreed, and what done looks like" /></label>
                 <div className="grid2">
-                  <label className="field">Owner<select className="input" name="assigned_to">{people.map((p) => <option key={p.id} value={p.id}>{p.full_name}</option>)}</select></label>
+                  <label className="field">Owner<select className="input" name="assigned_to"><option value="">Decide later</option>{people.map((p) => <option key={p.id} value={p.id}>{p.full_name}</option>)}</select></label>
                   <label className="field">Due (IST)<input className="input" type="datetime-local" name="due_at" defaultValue={`${istDate(new Date(Date.now() + 2 * 86_400_000))}T17:30`} /></label>
                 </div>
+                <p className="muted">Source: Meeting action. It goes to Basil for the go-ahead unless you can give it yourself.</p>
                 <div><Submit kind="quiet">Create task</Submit></div>
               </Form>
             )}

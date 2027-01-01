@@ -1,81 +1,165 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Form, Submit } from "@/components/form";
-import { ApprovalChain, Empty, Head, History, Pipeline, Priority, Section, Status, Value } from "@/components/ui";
+import { OverrideForm } from "@/components/gate-card";
+import { Discussion } from "@/components/discussion";
+import { Empty, GateFlags, GateTrail, Head, History, Pipeline, Priority, Section, Status, Value } from "@/components/ui";
 import { CreativePreview, CreativeWork, CopyWork, NoteWork, ProofWork, ShootWork } from "@/components/task-work";
 import { activeUsers, requireUser } from "@/lib/auth";
-import { COPY_FIELDS, CREATIVE, LANGS, OPEN, PRIORITIES, PUBLISHING, REASON_TAGS, WORKFLOWS } from "@/lib/config";
+import { COPY_FIELDS, CREATIVE, GATE1_REASONS, GATE2_REASONS, LANGS, OPEN, PRIORITIES, PUBLISHING, TASK_SOURCES, WORKFLOWS } from "@/lib/config";
 import { q } from "@/lib/db";
-import { getTask, history, listTasks } from "@/lib/queries";
-import { canSeeBranch, canWorkOn } from "@/lib/services";
-import { fmtDateTime, istDate, istInput } from "@/lib/time";
+import { comments, gateTrail, getTask, history, listTasks } from "@/lib/queries";
+import { canSeeBranch, canStartDiscussion, canWorkOn, creativeRole } from "@/lib/services";
+import { ago, fmtDateTime, istDate, istInput } from "@/lib/time";
 
 export default async function Task({ params }: { params: Promise<{ id: string }> }) {
   const u = await requireUser();
   const id = Number((await params).id) || 0;
   const t = await getTask(q, id);
   if (!t || t.stage_type === "parent" || !canSeeBranch(u, t.branch_id)) notFound();
-  const [[p], siblings, versions, approvals, [shoot], [meeting], findings, assets, events, people] = await Promise.all([
+  const [[p], siblings, versions, legacy, [shoot], [meeting], findings, assets, events, people, thread] = await Promise.all([
     q(`SELECT * FROM projects WHERE id=$1`, [t.project_id]),
     t.project_id ? listTasks(q, null, { project: t.project_id }) : [],
     q(`SELECT v.*, u.full_name AS uploader FROM creative_versions v JOIN users u ON u.id=v.uploader_id JOIN tasks t ON t.id=v.task_id
        WHERE v.task_id=$1 OR ($2::int IS NOT NULL AND t.project_id=$2) ORDER BY v.version_no DESC`, [id, t.project_id]),
-    q(`SELECT a.*, u.full_name AS approver, x.full_name AS bypasser FROM approvals a LEFT JOIN users u ON u.id=a.approver_id LEFT JOIN users x ON x.id=a.auto_bypassed_by
+    // v5.1 three-tier sign-offs, kept read-only for history.
+    q(`SELECT a.*, coalesce(u.full_name, x.full_name) AS approver FROM approvals a LEFT JOIN users u ON u.id=a.approver_id LEFT JOIN users x ON x.id=a.auto_bypassed_by
        JOIN tasks t ON t.id=a.task_id WHERE a.task_id=$1 OR t.project_id=$2 ORDER BY a.id`, [id, t.project_id]),
     q(`SELECT s.* FROM shoot_logs s JOIN tasks t ON t.id=s.task_id WHERE t.id=$1 OR ($2::int IS NOT NULL AND t.project_id=$2)`, [id, t.project_id]),
     q(`SELECT id, title FROM meetings WHERE task_id=$1 OR id=$2`, [id, t.meeting_id]),
     q(`SELECT * FROM market_audits WHERE task_id=$1 OR id=$2 ORDER BY id`, [id, t.audit_id]),
     q(`SELECT a.*, b.vault_url FROM branch_assets a JOIN branches b ON b.id=a.branch_id WHERE a.branch_id=$1 ORDER BY kind`, [t.branch_id]),
-    history(q, "task", id), activeUsers(),
+    history(q, "task", id), activeUsers(), comments(q, id),
   ]);
   const mine = canWorkOn(u, t), workable = mine && OPEN.includes(t.status) && !!t.assigned_to;
   const copyTask = siblings.find((s) => s.stage_type === "copy");
   const creative = CREATIVE.includes(t.stage_type) ? t : siblings.find((s) => CREATIVE.includes(s.stage_type));
   const isCreative = CREATIVE.includes(t.stage_type);
-  const latest = versions[0];
-  const reviewing = isCreative && t.status === "pending_approval" && u.approval_tier >= t.approval_tier && !!latest;
-  const skipping = reviewing && t.approval_tier < u.approval_tier;
+  // Gate 1 is carried by a one-off task itself, or by its project's Go-ahead step.
+  const scopeStep = t.project_id ? siblings.find((s) => s.stage_type === "scope") : t;
+  const trail = await gateTrail(q, [t.id, creative?.id, scopeStep?.id].filter(Boolean));
+  const latest = versions.find((v) => v.task_id === creative?.id);
+  const role = isCreative && t.gate === "creative" ? creativeRole(u, t) : null;
   const showCopy = copyTask && copyTask.id !== t.id && Object.values(copyTask.copy).some(Boolean) && copyTask.status === "completed";
-  const lastNo = approvals.filter((a) => a.task_id === creative?.id && ["Changes requested", "Revoked"].includes(a.decision)).at(-1);
+  const lastNo = trail.logs.filter((g) => g.task_id === creative?.id && g.decision === "rejected").at(-1);
+  const revoked = events.find((e) => e.action === "Approval revoked");
+  const scopeNo = trail.logs.filter((g) => g.task_id === scopeStep?.id && g.decision === "rejected").at(-1);
   const eligible = people.filter((x) => x.id !== t.assigned_to && (!x.branch_ids || x.branch_ids.includes(t.branch_id)));
+  const isCreator = t.created_by_user_id === u.id;
+  const canEdit = !t.project_id && (isCreator || u.approval_tier >= 1) && t.status !== "completed";
+  const forwardedToExec = people.some((x) => x.can_override && t.forwarded_to.includes(x.id));
 
   return (
     <>
-      <Head title={t.title}><Priority value={t.priority} /><Status value={t.status} /></Head>
+      <Head title={t.title}>
+        <GateFlags task={t} />
+        {t.final_approved_at && <span className="chip s-completed">Final approved</span>}
+        <Priority value={t.priority} /><Status value={t.status} />
+      </Head>
       {siblings.length > 0 && <div className="mb-5"><Pipeline steps={siblings} current={t.id} /></div>}
       {t.status === "locked" && <p className="section">Locked until &ldquo;{t.waiting_for}&rdquo; is finished. It will unlock by itself and {t.owner ?? "the owner"} will get an alert.</p>}
       {t.status === "blocked" && (
         <div className="section"><b className="late">Blocked: {t.blocked_reason}</b>
           {mine && <Form op="unblockTask" hidden={{ task_id: id }} className="mt-3"><Submit>Resume task</Submit></Form>}</div>
       )}
-      {t.status === "changes_requested" && lastNo && (
-        <div className="section"><b>Changes requested by {lastNo.approver}{lastNo.reason_tag && ` (${lastNo.reason_tag})`}</b><p className="pre">{lastNo.note}</p></div>
+      {t.status === "changes_requested" && (lastNo || revoked) && (
+        lastNo && (!revoked || +lastNo.decided_at > +revoked.at)
+          ? <div className="section"><b>Changes requested by {lastNo.actor} ({lastNo.reject_reason_tag})</b><p className="pre">{lastNo.note}</p></div>
+          : <div className="section"><b>Approval revoked by {revoked.actor}</b><p className="pre">{revoked.detail}</p></div>
       )}
 
       <div className="cols">
         <div>
-          {reviewing && (
-            <Section title={`Review ${latest.label}`}>
-              <CreativePreview links={latest.links} />
-              {latest.note && <p className="my-3">{latest.uploader}: {latest.note}</p>}
-              <Form op="approve" hidden={{ task_id: id, version_id: latest.id }} className="stack split">
-                {t.approval_tier === 1 && t.tamil_self_written && <label className="check"><input type="checkbox" name="tamil_checked" /> I checked the self-written Tamil copy</label>}
-                {skipping && <label className="field">Reason for skipping lower tiers<input className="input" name="override_reason" defaultValue="Fast-track sign-off" /></label>}
-                <div><Submit>{skipping ? "Approve and skip lower tiers" : "Approve"}</Submit></div>
-              </Form>
-              <Form op="requestChanges" hidden={{ task_id: id, version_id: latest.id }} className="stack split">
-                <fieldset><legend>Or send it back</legend>
-                  <div className="row">{REASON_TAGS.map((r) => <label key={r} className="check"><input type="radio" name="reason_tag" value={r} /> {r}</label>)}</div>
-                </fieldset>
-                <label className="field">What needs to change?<textarea className="input" name="note" rows={3} /></label>
-                <p className="muted">Copy goes back to the writer first. Everything else goes to {t.owner}.</p>
-                <div><Submit kind="danger">Request changes</Submit></div>
-              </Form>
+          {/* ---------- Gate 1 ---------- */}
+          {scopeStep && scopeStep.status === "pending_go_ahead" && (scopeStep.id === t.id || !t.project_id || t.status === "locked") && (
+            <Section title="Gate 1 · Scope / Go-Ahead">
+              <p className="mb-3">Waiting for Basil&apos;s go-ahead for {ago(scopeStep.gate_since)}. Created by {t.creator}, source: <b>{t.source_tag}</b>.
+                {scopeStep.id !== t.id && <> <Link href={`/tasks/${scopeStep.id}`}>Open the go-ahead step</Link>.</>}</p>
+              {u.can_scope_approve && scopeStep.id === t.id && (
+                <>
+                  <Form op="goAhead" hidden={{ task_id: id }} className="stack">
+                    {!t.project_id && (
+                      <label className="field">Owner <small>{t.owner ? "keep or change" : "nobody is set yet"}</small>
+                        <select className="input" name="assigned_to" defaultValue={t.assigned_to ?? ""}><option value="">{t.owner ? t.owner : "Decide later"}</option>
+                          {eligible.map((x) => <option key={x.id} value={x.id}>{x.full_name}{x.is_on_leave ? " (on leave)" : ""}</option>)}</select></label>
+                    )}
+                    <label className="field">Note <small>optional</small><input className="input" name="note" /></label>
+                    <div><Submit>Give go-ahead</Submit></div>
+                  </Form>
+                  <Form op="rejectScope" hidden={{ task_id: id }} className="stack split">
+                    <fieldset><legend>Or mark as not approved</legend>
+                      <div className="row">{GATE1_REASONS.map((r) => <label key={r} className="check"><input type="radio" name="reject_reason_tag" value={r} /> {r}</label>)}</div>
+                    </fieldset>
+                    <label className="field">Note for {t.creator} <small>optional</small><input className="input" name="note" /></label>
+                    <div><Submit kind="danger">Not approved</Submit></div>
+                  </Form>
+                </>
+              )}
+              {u.can_override && !u.can_scope_approve && scopeStep.id === t.id && <div className="split"><OverrideForm task={t} /></div>}
             </Section>
           )}
-          {isCreative && t.status === "pending_approval" && !reviewing && <Section title="With approvers">{latest && <CreativePreview links={latest.links} />}</Section>}
+          {scopeStep?.status === "rejected" && (
+            <Section title="Gate 1 · Not approved">
+              {scopeNo && <p><b>{scopeNo.reject_reason_tag}</b> by {scopeNo.actor}, {fmtDateTime(scopeNo.decided_at)}{scopeNo.note && `: ${scopeNo.note}`}</p>}
+              {(isCreator || u.approval_tier >= 1) && (
+                <Form op="resubmitScope" hidden={{ task_id: scopeStep.id }} className="stack split">
+                  <p className="muted">{t.project_id ? <>Fix the brief on the <Link href={`/projects/${t.project_id}`}>project page</Link> first if needed.</> : "Edit the brief below first if needed."}</p>
+                  <label className="field">What changed?<input className="input" name="note" /></label>
+                  <div><Submit>Resubmit for go-ahead</Submit></div>
+                </Form>
+              )}
+            </Section>
+          )}
+
+          {/* ---------- Gate 2 ---------- */}
+          {isCreative && t.gate === "creative" && latest && (
+            <Section title={`Gate 2 · Creative QA: ${latest.label}`}>
+              <CreativePreview links={latest.links} />
+              {latest.note && <p className="my-3">{latest.uploader}: {latest.note}</p>}
+              {t.forwarded_names?.length > 0 && <p className="split"><b>Forwarded for review.</b> Current reviewers: Shehshadi and {t.forwarded_names.join(" and ")}.</p>}
+              {role && (
+                <Form op="approve" hidden={{ task_id: id, version_id: latest.id }} className="stack split">
+                  {role === "intervention" && <p className="muted">This is pending with Shehshadi. Approving it now is recorded as a management intervention, with you as the approver.</p>}
+                  {t.tamil_self_written && <label className="check"><input type="checkbox" name="tamil_checked" /> I checked the self-written Tamil copy</label>}
+                  <label className="field">Note <small>optional</small><input className="input" name="note" /></label>
+                  <div><Submit>{role === "intervention" ? "Approve (management intervention)" : "Approve: final approved"}</Submit></div>
+                </Form>
+              )}
+              {(role === "owner" || role === "forwarded") && (
+                <Form op="requestChanges" hidden={{ task_id: id, version_id: latest.id }} className="stack split">
+                  <fieldset><legend>Or send it back</legend>
+                    <div className="row">{GATE2_REASONS.map((r) => <label key={r} className="check"><input type="radio" name="reject_reason_tag" value={r} /> {r}</label>)}</div>
+                  </fieldset>
+                  <label className="field">What needs to change?<textarea className="input" name="note" rows={3} /></label>
+                  <p className="muted">Copy Fix goes back to the writer first. The others go to {t.owner ?? "the creative's owner"}.</p>
+                  <div><Submit kind="danger">Request changes</Submit></div>
+                </Form>
+              )}
+              {role === "owner" && (
+                <details className="split"><summary><b>Forward for management review</b></summary>
+                  <Form op="forwardApproval" hidden={{ task_id: id, version_id: latest.id }} className="stack mt-3">
+                    <fieldset><legend>Send to</legend>
+                      <div className="row">{[["scope", "Basil"], ["executive", "Mishal Sir"], ["both", "Both"]].map(([v, l]) => <label key={v} className="check"><input type="radio" name="forward_to" value={v} defaultChecked={v === "scope"} /> {l}</label>)}</div>
+                    </fieldset>
+                    <label className="field">What is the doubt, risk or decision needed?<textarea className="input" name="reason" rows={3} /></label>
+                    <p className="muted">It stays in your queue as well, and the same version is reviewed.</p>
+                    <div><Submit kind="quiet">Forward</Submit></div>
+                  </Form>
+                </details>
+              )}
+              {role === "forwarded" && u.can_scope_approve && !forwardedToExec && (
+                <details className="split"><summary><b>Escalate to Mishal Sir</b></summary>
+                  <Form op="escalateApproval" hidden={{ task_id: id, version_id: latest.id }} className="stack mt-3">
+                    <label className="field">Why does this need executive direction?<textarea className="input" name="reason" rows={3} /></label>
+                    <div><Submit kind="quiet">Escalate</Submit></div>
+                  </Form>
+                </details>
+              )}
+              {u.can_override && !role && <div className="split"><OverrideForm task={t} versionId={latest.id} /></div>}
+            </Section>
+          )}
           {t.stage_type === "approval" && creative && (
-            <Section title="Approval"><p>This step follows the creative. <Link href={`/tasks/${creative.id}`}>Open {creative.title}</Link> to review it.</p></Section>
+            <Section title="Creative QA"><p>This step follows the creative. <Link href={`/tasks/${creative.id}`}>Open {creative.title}</Link> to review it.</p></Section>
           )}
 
           {t.stage_type === "copy" && <Section title={t.title.split(":")[0]}><CopyWork task={t} project={p} editable={workable} /></Section>}
@@ -83,7 +167,7 @@ export default async function Task({ params }: { params: Promise<{ id: string }>
             <Section title="Submit a version"><CreativeWork task={t} project={p} copy={copyTask?.copy ?? {}} next={(latest?.version_no ?? 0) + 1} previous={latest} /></Section>
           )}
           {t.stage_type === "shoot" && t.status !== "locked" && <Section title="Shoot"><ShootWork task={t} shoot={shoot} workable={workable} isShooter={t.assigned_to === u.id} canSchedule={mine || u.approval_tier >= 1} /></Section>}
-          {t.stage_type === "note" && t.status !== "locked" && <Section title="Outcome"><NoteWork task={t} editable={workable} auditId={u.approval_tier >= 1 ? t.audit_id : null} /></Section>}
+          {t.stage_type === "note" && !["locked", "pending_go_ahead", "rejected"].includes(t.status) && <Section title="Outcome"><NoteWork task={t} editable={workable} auditId={u.approval_tier >= 1 ? t.audit_id : null} /></Section>}
           {t.stage_type === "audit" && t.status !== "locked" && (
             <Section title="Findings" count={findings.length}>
               {findings.map((a) => <p key={a.id} className="mb-2"><b>{a.dropoff}</b> from {a.source_tag}, {a.leads_checked} leads: {a.feedback}</p>)}
@@ -104,18 +188,23 @@ export default async function Task({ params }: { params: Promise<{ id: string }>
               {versions.filter((v) => v.task_id === creative.id).map((v) => (
                 <div key={v.id} className="mb-5 stack">
                   <p><b>{v.label}</b> <span className="muted">by {v.uploader}, {fmtDateTime(v.submitted_at)}</span></p>
-                  <ApprovalChain task={v.id === latest.id ? creative : {}} version={v} approvals={approvals} finalTier={p.needs_final_signoff ? 3 : 2} />
-                  {approvals.filter((a) => a.version_id === v.id && a.note).map((a) => <p key={a.id} className="muted">{a.approver ?? a.bypasser}: {a.reason_tag && <b>{a.reason_tag}. </b>}{a.note}</p>)}
+                  <GateTrail logs={trail.logs} referrals={trail.referrals} versionId={v.id} />
+                  {legacy.filter((a) => a.version_id === v.id).map((a) => (
+                    <p key={a.id} className="muted">Before v5.2, tier {a.tier_level}: {a.decision} by {a.approver}, {fmtDateTime(a.decided_at)}{a.note && `. ${a.note}`}</p>
+                  ))}
                   <p className="row">{Object.entries(v.links as Record<string, string>).map(([k, url]) => <a key={k} href={url} target="_blank" rel="noreferrer">{k}</a>)}</p>
                 </div>
               ))}
               {isCreative && t.status === "completed" && u.approval_tier >= 2 && p.status === "active" && (
                 <details><summary><b>Reopen this creative</b></summary>
-                  <Form op="reopenCreative" hidden={{ task_id: id }} className="stack mt-3"><p className="muted">This cancels the approval and locks publishing until a new version is approved.</p>
+                  <Form op="reopenCreative" hidden={{ task_id: id }} className="stack mt-3"><p className="muted">This cancels the approval and locks publishing until a new version passes Creative QA.</p>
                     <label className="field">Reason<input className="input" name="reason" /></label><div><Submit kind="danger">Reopen creative</Submit></div></Form>
                 </details>
               )}
             </Section>
+          )}
+          {scopeStep && trail.logs.some((g) => g.task_id === scopeStep.id) && (
+            <Section title="Go-ahead record"><GateTrail logs={trail.logs.filter((g) => g.task_id === scopeStep.id)} referrals={[]} /></Section>
           )}
 
           {showCopy && (
@@ -126,7 +215,10 @@ export default async function Task({ params }: { params: Promise<{ id: string }>
           {creative?.tamil_copy && (
             <Section title="Tamil copy on the poster">{creative.tamil_self_written && <p className="mb-2"><span className="focus">Tamil copy self-written</span></p>}<p className="pre text-lg" lang="ta">{creative.tamil_copy}</p></Section>
           )}
-          <Section title="History"><History events={events} /></Section>
+          <Section title="Discussion" count={thread.length} id="discussion">
+            <Discussion taskId={id} comments={thread} canStart={canStartDiscussion(u)} isCreative={isCreative} />
+          </Section>
+          <Section title="Activity"><History events={events} /></Section>
         </div>
 
         <div>
@@ -136,6 +228,10 @@ export default async function Task({ params }: { params: Promise<{ id: string }>
               <div><dt>Owner</dt><dd>{t.owner ?? "No owner yet"}{t.owner_on_leave && " (on leave)"}</dd></div>
               <div><dt>Due</dt><dd className={t.overdue ? "late" : ""}>{fmtDateTime(t.due_at)}</dd></div>
               <div><dt>Branch</dt><dd><Link href={`/branches/${t.branch_id}`}>{t.branch}</Link></dd></div>
+              <div><dt>Source</dt><dd>{t.source_tag}</dd></div>
+              <div><dt>Created by</dt><dd>{t.creator}, {fmtDateTime(t.created_at)}</dd></div>
+              {t.final_approved_at && <div><dt>Final approved</dt><dd>{fmtDateTime(t.final_approved_at)}</dd></div>}
+              {t.template_id && <div><dt>Routine</dt><dd><Link href="/routines">Recurring routine #{t.template_id}</Link></dd></div>}
               {t.revision_count > 0 && <div><dt>Revisions</dt><dd>{t.revision_count}</dd></div>}
               {p && <div><dt>Project</dt><dd><Link href={`/projects/${p.id}`}>{p.name}</Link>, {WORKFLOWS[p.workflow_type].name}</dd></div>}
               {t.meeting_id && meeting && <div><dt>From meeting</dt><dd><Link href={`/meetings/${meeting.id}`}>{meeting.title}</Link></dd></div>}
@@ -146,7 +242,24 @@ export default async function Task({ params }: { params: Promise<{ id: string }>
                 <Form op="blockTask" hidden={{ task_id: id }} className="stack mt-2"><label className="field">What is blocking you?<input className="input" name="reason" /></label><div><Submit kind="quiet">Tell Basil</Submit></div></Form>
               </details>
             )}
+            {(isCreator || u.approval_tier >= 1) && t.status !== "completed" && !["approval", "scope"].includes(t.stage_type) && (
+              <Form key={String(t.spot_check_flag)} op="setSpotCheck" hidden={{ task_id: id, spot_check_flag: t.spot_check_flag ? null : 1 }} className="split">
+                <p className="muted mb-2">For major launches, ads and other high-impact work. Basil sees it on his dashboard; it doesn&apos;t hold anything up.</p>
+                <Submit kind="quiet">{t.spot_check_flag ? "Remove spot-check flag" : "Flag for Basil's spot-check"}</Submit>
+              </Form>
+            )}
           </Section>
+          {canEdit && (
+            <Section title="Edit brief">
+              <Form op="editTask" hidden={{ task_id: id }}>
+                <label className="field">Task title<input className="input" name="title" defaultValue={t.title} /></label>
+                <label className="field">Brief<textarea className="input" name="instructions" rows={4} defaultValue={t.instructions} /></label>
+                <label className="field">Source tag<select className="input" name="source_tag" defaultValue={TASK_SOURCES.includes(t.source_tag) ? t.source_tag : ""}>
+                  <option value="" disabled>Choose a source</option>{TASK_SOURCES.map((s) => <option key={s}>{s}</option>)}</select></label>
+                <div><Submit kind="quiet">Save</Submit></div>
+              </Form>
+            </Section>
+          )}
           {p && (
             <Section title="Brief">
               <dl className="kv">
@@ -163,7 +276,7 @@ export default async function Task({ params }: { params: Promise<{ id: string }>
             {shoot?.raw_url && <p className="split">Raw footage: <Value v={shoot.raw_url} /></p>}
           </Section>
 
-          {t.stage_type !== "approval" && (
+          {!["approval", "scope"].includes(t.stage_type) && (
             <Section title={u.approval_tier >= 2 ? "Manage" : "Priority"}>
               {u.approval_tier >= 2 ? (
                 <Form key={t.priority} op="setPriority" hidden={{ task_id: id }}>

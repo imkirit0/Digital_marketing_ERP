@@ -19,7 +19,7 @@ export default async function Projects({ searchParams }: { searchParams: Promise
      GROUP BY p.id, b.name, u.full_name ORDER BY p.end_date, p.id`, [scope, f.type || null, status, day(f.from), day(f.to)]);
   return (
     <>
-      <Head title="Projects">{u.approval_tier >= 1 && <Link href="/projects/new" className="btn btn-primary">New project</Link>}</Head>
+      <Head title="Projects"><Link href="/projects/new" className="btn btn-primary">New project</Link></Head>
       <form className="row mb-5 items-end">
         <label className="field">Workflow<select name="type" className="input" defaultValue={f.type}><option value="">All</option>{Object.entries(WORKFLOWS).map(([k, w]) => <option key={k} value={k}>{w.name}</option>)}</select></label>
         <label className="field">Status<select name="status" className="input" defaultValue={status}><option value="active">Active</option><option value="completed">Completed</option><option value="all">All</option></select></label>
@@ -36,7 +36,7 @@ export default async function Projects({ searchParams }: { searchParams: Promise
                 <td data-label="Steps done"><div className="flex items-center gap-2"><span className="whitespace-nowrap tnum">{p.done} of {p.total}</span><div className="meter grow"><i style={{ width: `${(p.done / p.total) * 100}%` }} /></div></div></td><td data-label="Finish by" className="whitespace-nowrap">{fmtDate(p.end_date)}</td></tr>
             ))}</tbody>
           </table></div>
-        ) : <Empty>No projects match.{u.approval_tier >= 1 && " Start one with New project: no brief in the app means no work."}</Empty>}
+        ) : <Empty>No projects match. Start one with New project: no brief in the app means no work.</Empty>}
       </Section>
     </>
   );

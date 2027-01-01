@@ -18,6 +18,7 @@ export default async function Project({ params }: { params: Promise<{ id: string
   const [list, events] = await Promise.all([listTasks(q, null, { project: id }), history(q, "project", id)]);
   const steps = list.toSorted((a, b) => a.step_order - b.step_order || a.id - b.id);
   const done = steps.filter((s) => s.status === "completed").length;
+  const scope = steps.find((s) => s.stage_type === "scope");
   return (
     <>
       <Head title={p.name}><Status value={p.status === "completed" ? "completed" : "in_progress"} /></Head>
@@ -36,11 +37,14 @@ export default async function Project({ params }: { params: Promise<{ id: string
             {p.insight && <div><dt>Market insight</dt><dd className="pre">{p.insight}</dd></div>}
             <div><dt>Language</dt><dd>{LANGS[p.language as keyof typeof LANGS]}</dd></div>
             <div><dt>Meta Ads</dt><dd>{p.requires_meta_ad ? "Yes" : "No"}</dd></div>
-            <div><dt>Final sign-off</dt><dd>{p.needs_final_signoff ? "Mishal Sir" : "Basil"}</dd></div>
+            <div><dt>Source</dt><dd>{p.source_tag}</dd></div>
+            <div><dt>Go-ahead (Gate 1)</dt><dd>{scope ? <Link href={`/tasks/${scope.id}`}>{scope.status === "completed" ? `Given${scope.is_auto_go_ahead ? " (Auto-Go-Ahead)" : ""}` : scope.status === "rejected" ? "Not approved" : "Waiting for Basil"}</Link> : "Before v5.2"}</dd></div>
+            <div><dt>Creative sign-off</dt><dd>Shehshadi (Gate 2 Creative QA)</dd></div>
+            {steps.some((s) => s.spot_check_flag) && <div><dt>Spot-check</dt><dd>Flagged for Basil</dd></div>}
             <div><dt>Dates</dt><dd>{fmtDate(p.start_date)} to {fmtDate(p.end_date)}</dd></div>
             <div><dt>Created by</dt><dd>{p.creator}</dd></div>
           </dl>
-          {u.approval_tier >= 1 && p.status === "active" && (
+          {(u.approval_tier >= 1 || p.created_by === u.id) && p.status === "active" && (
             <details className="split"><summary><b>Edit brief</b></summary>
               <Form op="editBrief" hidden={{ project_id: p.id }} className="stack mt-3">
                 <p className="muted">Everyone with an open step will be told to check their work.</p>

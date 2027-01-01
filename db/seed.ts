@@ -1,13 +1,23 @@
 import type { Db, Q } from "../lib/db";
 import { hashPassword } from "../lib/password";
 import { Input } from "../lib/form";
-import { OPS, type OpName, type User } from "../lib/services";
+import { OPS, runTemplate, type OpName, type User } from "../lib/services";
 import { PLATFORMS } from "../lib/config";
 import { istDate } from "../lib/time";
 
-// username, name, title, role, tier, skills, backups (from the handover sheet, unranked)
-const TEAM: [string, string, string, string, number, string[], string[]][] = [
-  ["mishal", "Mishal Sir", "Leadership / Final Approver", "leader", 3, [], []],
+type Member = [string, string, string, string, number, string[], string[]];
+// username, name, title, role, access level, skills, backups (from the handover sheet, unranked)
+/** v5.2 section 7. Also added to databases from v5.1 by lib/migrate.ts. */
+export const V52_ROSTER: Member[] = [
+  ["abiram", "Abiram", "Graphic Designer", "designer", 0, ["Poster Design"], ["arshad"]],
+  ["sai", "Sai", "Graphic Designer", "designer", 0, ["Poster Design"], ["arshad"]],
+];
+/** v5.2 section 8: who holds each gate right at the start. */
+export const GATE_RIGHTS: Record<string, "can_scope_approve" | "can_creative_approve" | "can_override"> = {
+  basil: "can_scope_approve", shehshadi: "can_creative_approve", mishal: "can_override",
+};
+const TEAM: Member[] = [
+  ["mishal", "Mishal Sir", "Leadership / Executive", "leader", 3, [], []],
   ["basil", "Basil", "Department Head", "head", 2, [], ["mishal"]],
   ["shehshadi", "Shehshadi", "Marketing Strategist", "strategist", 1, ["Strategy", "Meetings"], ["basil"]],
   ["writer", "Content Writer", "Content Writer", "writer", 0, ["Copy", "Script", "SEO"], ["shehshadi"]],
@@ -19,6 +29,7 @@ const TEAM: [string, string, string, string, number, string[], string[]][] = [
   ["arshad", "Arshad", "Graphic Designer", "designer", 0, ["Poster Design"], ["lal"]],
   ["sarathi", "Sarathi", "Graphic Designer (Tamil Focus)", "tamil_designer", 0, ["Poster Design", "Tamil"], ["lal", "arshad"]],
   ["mubin", "Mubin", "Market & Sales Analyst", "analyst", 0, ["Audit", "Callbacks"], ["shehshadi"]],
+  ...V52_ROSTER,
 ];
 
 export async function seed(db: Db) {
@@ -34,6 +45,9 @@ export async function seed(db: Db) {
         [username, name, title, role, tier, skills, hashPassword(pw)]);
     for (const [username, , , , , , backups] of TEAM)
       await q(`UPDATE users SET backup_ids = ARRAY(SELECT id FROM users WHERE username = ANY($2::text[]) ORDER BY id) WHERE username=$1`, [username, backups]);
+    for (const [username, cap] of Object.entries(GATE_RIGHTS)) await q(`UPDATE users SET ${cap}=true WHERE username=$1`, [username]);
+    // A new database already has everything the one-time upgrade steps would add.
+    await q(`INSERT INTO app_migrations (name) VALUES ('v5.2-gate-rights'), ('v5.2-roster') ON CONFLICT DO NOTHING`);
     if (process.env.SEED_DEMO === "1") await demo(q);
   });
 }
@@ -54,28 +68,29 @@ async function demo(q: Q) {
   await as("basil", "addAsset", { branch_id: kochi, kind: "Colour", label: "Primary blue", value: "#0B5FA5" });
   await as("basil", "addAsset", { branch_id: kovai, kind: "Tamil font", label: "Anek Tamil", value: "https://fonts.google.com/specimen/Anek+Tamil" });
 
-  const make = (name: string, type: string, branch: number, lang: string, owners: Record<string, string>, start = -2) =>
-    as("shehshadi", "createProject", {
+  /** Shehshadi writes the brief; Basil gives the go-ahead unless `wait` keeps it in his Gate 1 queue. */
+  const make = async (name: string, type: string, branch: number, lang: string, owners: Record<string, string>, start = -2, wait = false, extra = {}) => {
+    await as("shehshadi", "createProject", {
       name, workflow_type: type, branch_id: branch, language: lang, goal: "Bring in enquiries for the next intake", offer: "Early-bird fee until month end",
-      brief_text: "Sample brief. Lead with the offer, keep the branch phone number visible, and use the vault logo.",
+      brief_text: "Sample brief. Lead with the offer, keep the branch phone number visible, and use the vault logo.", source_tag: "Campaign calendar",
       start_date: day(start), end_date: day(start + 7), platforms: Object.values(PLATFORMS).flat(),
-      ...Object.fromEntries(Object.entries(owners).map(([k, v]) => [`owner_${k}`, users[v].id])),
+      ...Object.fromEntries(Object.entries(owners).map(([k, v]) => [`owner_${k}`, users[v].id])), ...extra,
     });
+    if (!wait) await as("basil", "goAhead", { task_id: await task(name, "scope") });
+  };
   const copy = { headline: "New batch starts soon", sub_copy: "Limited seats at your branch", cta: "Call today", caption: "Admissions are open.", hashtags: "#admissions", ad_copy: "Join the next batch." };
   const script = {
     hook: "What changed after the course?", scenes: "Classroom, then interview", voice_over: "Student voice",
     on_screen: "Name and course", caption: "Hear it from our students", hashtags: "#students",
   };
   const links = { link_0: file + "4x5", link_1: file + "9x16", link_2: file + "banner" };
-  const signOff = async (id: number, ...who: string[]) => {
-    for (const w of who) await as(w, "approve", { task_id: id, version_id: await version(id), tamil_checked: 1 });
-  };
+  const signOff = async (id: number) => as("shehshadi", "approve", { task_id: id, version_id: await version(id), tamil_checked: 1 });
 
   // Finished work from the last two months, so reports have something to show.
   const publish = async (name: string, type: string, branch: number, lang: string, owners: Record<string, string>, start: number) => {
     await make(name, type, branch, lang, owners, start);
     const steps = await q(
-      `SELECT t.* FROM tasks t JOIN projects p ON p.id=t.project_id WHERE p.name=$1 AND t.stage_type NOT IN ('parent','brief','approval') ORDER BY t.id`, [name]);
+      `SELECT t.* FROM tasks t JOIN projects p ON p.id=t.project_id WHERE p.name=$1 AND t.stage_type NOT IN ('parent','brief','scope','approval') ORDER BY t.id`, [name]);
     for (const t of steps) {
       const who = owners[t.stage_key], task_id = t.id;
       if (t.stage_type === "copy")
@@ -87,26 +102,31 @@ async function demo(q: Q) {
         await as(who, "completeShoot", { task_id, raw_url: file + "footage", travel_mins: 40 });
       } else if (t.stage_type === "design" || t.stage_type === "edit") {
         await as(who, "submitVersion", { task_id, ...links });
-        await signOff(task_id, "shehshadi", "basil", "mishal");
+        await signOff(task_id);
       } else
         await as(who, "completeTask", {
-          task_id, output_note: "Sample: 12 keywords and an outline", proof_0: file + "post-1", proof_1: file + "post-2", proof_2: file + "post-3",
+          task_id, output_note: "Sample: 12 keywords and an outline", proof_0: file + "post-1", proof_1: file + "post-2", proof_2: file + "post-3", proof_3: file + "post-4", proof_4: file + "post-5",
           campaign_id: `SAMPLE-${task_id}`, cpl: "85.50", roas: "3.2", live_url: file + "blog", rank_check: "Position 14 to 6",
         });
     }
-    // The operations stamp "now", so move the finished work back to its own dates. The history log is append-only and keeps the seeding time.
+    // The operations stamp "now", so move the finished work back to its own dates. The history log keeps the seeding time.
     const [{ id }] = await q(`SELECT id FROM projects WHERE name=$1`, [name]);
     const began = `(p.start_date + time '10:00') AT TIME ZONE 'Asia/Kolkata'`;
     await q(`UPDATE projects p SET created_at=${began} WHERE id=$1`, [id]);
     await q(
-      `UPDATE tasks t SET created_at=${began}, completed_at=CASE t.stage_type WHEN 'brief' THEN ${began}
+      `UPDATE tasks t SET created_at=${began}, completed_at=CASE WHEN t.stage_type IN ('brief','scope') THEN ${began}
          ELSE coalesce(t.due_at, (p.end_date + time '17:30') AT TIME ZONE 'Asia/Kolkata') - interval '1 hour' END
        FROM projects p WHERE p.id=t.project_id AND p.id=$1`, [id]);
+    await q(`UPDATE tasks SET final_approved_at=completed_at WHERE project_id=$1 AND final_approved_at IS NOT NULL`, [id]);
     await q(`UPDATE creative_versions v SET submitted_at=t.completed_at - interval '4 hours' FROM tasks t WHERE t.id=v.task_id AND t.project_id=$1`, [id]);
-    await q(`UPDATE approvals a SET decided_at=t.completed_at - (3 - a.tier_level) * interval '1 hour' FROM tasks t WHERE t.id=a.task_id AND t.project_id=$1`, [id]);
+    // Sample data only: gate decisions are append-only, so the backdating briefly lifts that rule inside this transaction.
+    await q(`ALTER TABLE gate_logs DISABLE TRIGGER gate_logs_append_only`);
+    await q(`UPDATE gate_logs g SET decided_at=CASE WHEN g.version_id IS NULL THEN t.created_at + interval '1 hour' ELSE t.completed_at END
+             FROM tasks t WHERE t.id=g.task_id AND t.project_id=$1`, [id]);
+    await q(`ALTER TABLE gate_logs ENABLE TRIGGER gate_logs_append_only`);
   };
   const poster = { copy: "writer", design: "lal", social: "anal", ads: "abi", directory: "ajay" };
-  const reel = { copy: "writer", shoot: "adarsh", edit: "adarsh", social: "anal" };
+  const reel = { copy: "writer", shoot: "adarsh", edit: "adarsh", social: "anal", directory: "ajay" };
   const blog = { keywords: "ajay", copy: "writer", publish: "ajay" };
   await publish("Sample: Early-bird offer campaign", "campaign", kochi, "ML", poster, -62);
   await publish("Sample: Campus tour reel", "video", kochi, "ML", reel, -50);
@@ -114,7 +134,7 @@ async function demo(q: Q) {
   await publish("Sample: Career guide blog", "seo", kochi, "EN", blog, -31);
   await publish("Sample: Placement results campaign", "campaign", kovai, "TA", { ...poster, design: "sarathi" }, -24);
   await publish("Sample: Faculty introduction reel", "video", kovai, "EN", reel, -17);
-  await publish("Sample: Open house poster", "standalone", kochi, "EN", { ...poster, design: "arshad" }, -12);
+  await publish("Sample: Open house poster", "standalone", kochi, "EN", { ...poster, design: "abiram" }, -12);
 
   for (const [ago, branch, title, mom] of [
     [33, kovai, "Sample: Festival plan review", "Agreed the festival poster dates. The branch will share student photos."],
@@ -124,7 +144,10 @@ async function demo(q: Q) {
     const [m] = await q(`SELECT max(id) id FROM meetings`);
     await as("shehshadi", "closeMeeting", { meeting_id: m.id, start_at: day(-ago) + "T11:05", end_at: day(-ago) + "T12:00", mom_notes: mom });
     if (branch === kochi)
-      await as("shehshadi", "createTask", { branch_id: branch, meeting_id: m.id, title: "Sample: List missed callbacks", assigned_to: users.mubin.id, due_at: day(1) + "T17:00" });
+      await as("basil", "createTask", {
+        branch_id: branch, meeting_id: m.id, title: "Sample: List missed callbacks", instructions: "Every enquiry not called back within two days, with the date it came in.",
+        source_tag: "Meeting action", assigned_to: users.mubin.id, due_at: day(1) + "T17:00",
+      });
   }
   for (const [ago, branch, activity, source_tag, dropoff, leads_checked, feedback] of [
     [40, kochi, "Callback", "GMB", "Follow-up", 14, "Several callers had not been called back within two days."],
@@ -137,15 +160,20 @@ async function demo(q: Q) {
 
   // Work in progress: one example of each state.
 
+  // Gate 2, waiting long enough to breach the SLA, and forwarded by Shehshadi to Basil with a question.
   const c = "Sample: January admissions poster";
-  await make(c, "campaign", kochi, "ML", { copy: "writer", design: "lal", social: "anal", ads: "abi" });
+  await make(c, "campaign", kochi, "ML", { copy: "writer", design: "lal", social: "anal", ads: "abi" }, -2, false, { spot_check_flag: 1 });
   await as("writer", "copyReady", { task_id: await task(c, "copy"), ...copy });
   const cd = await task(c, "design");
   await as("lal", "submitVersion", { task_id: cd, ...links });
-  await signOff(cd, "shehshadi");
-  await q(`UPDATE tasks SET tier_since = now() - interval '30 hours' WHERE id=$1`, [cd]);
+  await q(`UPDATE tasks SET gate_since = now() - interval '30 hours' WHERE id=$1`, [cd]);
   await as("basil", "setPriority", { task_id: cd, priority: "Critical", reason: "Admissions close this month" });
+  await as("shehshadi", "forwardApproval", { task_id: cd, version_id: await version(cd), forward_to: "scope", reason: "The fee shown differs from last month's poster. Is the new fee confirmed?" });
+  await as("shehshadi", "addComment", { task_id: cd, comment_text: "Logo and colours are right. I only have the fee question for Basil.", refers_to: "version" });
+  const [first] = await q(`SELECT max(id) id FROM task_comments`);
+  await as("lal", "addComment", { task_id: cd, parent_comment_id: first.id, comment_text: "The fee came from the branch's message on Monday." });
 
+  // Tamil poster with designer-written Tamil copy, waiting for Creative QA.
   const s = "Sample: Pongal greeting poster";
   await make(s, "standalone", kovai, "TA", { copy: "writer", design: "sarathi", social: "anal", directory: "ajay" });
   await as("writer", "copyReady", { task_id: await task(s, "copy"), ...copy });
@@ -158,7 +186,9 @@ async function demo(q: Q) {
   await as("adarsh", "scheduleShoot", { task_id: await task(v, "shoot"), planned_at: day(1) + "T10:00", planned_mins: 120 });
 
   await make("Sample: Local search refresh", "seo", kochi, "EN", { keywords: "ajay", copy: "writer", publish: "ajay" });
-  await make("Sample: Course comparison poster", "standalone", kochi, "EN", { copy: "writer", design: "arshad", social: "anal", directory: "ajay" });
+  await make("Sample: Course comparison poster", "standalone", kochi, "EN", { copy: "writer", design: "sai", social: "anal", directory: "ajay" });
+  // Gate 1: a project still waiting in Basil's queue.
+  await make("Sample: Diwali offer campaign", "campaign", kovai, "TA", { ...poster, design: "sarathi" }, 3, true);
 
   /** A poster project taken as far as its first submitted version. */
   const submitted = async (name: string, type: string, start?: number) => {
@@ -169,13 +199,15 @@ async function demo(q: Q) {
     return id;
   };
   const changes = await submitted("Sample: Weekend batch poster", "standalone");
-  await as("shehshadi", "requestChanges", { task_id: changes, version_id: await version(changes), reason_tag: "Design", note: "Make the phone number larger and use the vault logo." });
+  await as("shehshadi", "requestChanges", { task_id: changes, version_id: await version(changes), reject_reason_tag: "Design Polish", note: "Make the phone number larger and use the vault logo." });
   await as("basil", "setFocus", { task_id: changes });
-  await signOff(await submitted("Sample: New course launch", "campaign"), "shehshadi", "basil");
+  // Basil steps in on an item pending with Shehshadi (management intervention).
+  const launch = await submitted("Sample: New course launch", "campaign");
+  await as("basil", "approve", { task_id: launch, version_id: await version(launch) });
 
   const blocked = "Sample: Scholarship test campaign";
   const bd = await submitted(blocked, "campaign", -6);
-  await as("mishal", "approve", { task_id: bd, version_id: await version(bd), override_reason: "Test date is close" });
+  await as("mishal", "overrideGate", { task_id: bd, version_id: await version(bd), reason: "Test date is close" });
   await as("abi", "blockTask", { task_id: await task(blocked, "ads"), reason: "Waiting for the branch to confirm the ad budget" });
 
   const late = "Sample: Fee reminder poster";
@@ -188,6 +220,29 @@ async function demo(q: Q) {
   await as("writer", "copyReady", { task_id: await task(live, "copy"), ...script });
   await as("abi", "scheduleShoot", { task_id: await task(live, "shoot"), planned_at: day(0) + "T10:00", planned_mins: 120 });
   await as("abi", "startShoot", { task_id: await task(live, "shoot") });
+
+  // Task creation by any team member: one waiting for go-ahead, one refused as a duplicate.
+  await as("anal", "createTask", {
+    branch_id: kochi, title: "Sample: Reel for the branch anniversary", instructions: "A 20-second reel with photos from the last ten years.",
+    source_tag: "Team idea", assigned_to: users.anal.id, due_at: day(4) + "T17:30",
+  });
+  await as("ajay", "createTask", {
+    branch_id: kochi, title: "Sample: Update GMB opening hours", instructions: "The branch now opens at 9 AM on Saturdays.",
+    source_tag: "Branch request", assigned_to: users.ajay.id, due_at: day(1) + "T17:30",
+  });
+  const [dup] = await q(`SELECT max(id) id FROM tasks`);
+  await as("basil", "rejectScope", { task_id: dup.id, reject_reason_tag: "Duplicate", note: "Already covered by the Local search refresh project." });
+
+  // A weekly routine, pre-approved by Basil, whose earlier run went through Auto-Go-Ahead.
+  await as("ajay", "createTask", {
+    branch_id: kochi, title: "Sample: Weekly GMB post", instructions: "One post with this week's batch timings and a photo from the branch.",
+    source_tag: "Routine", assigned_to: users.ajay.id, due_at: day(0) + "T17:30", repeat: "weekly", run_day: ((new Date(day(0)).getUTCDay() + 6) % 7) + 1,
+  });
+  const [tpl] = await q(`SELECT * FROM task_templates ORDER BY id DESC LIMIT 1`);
+  await as("basil", "goAhead", { task_id: (await q(`SELECT max(id) id FROM tasks WHERE template_id=$1`, [tpl.id]))[0].id });
+  await as("basil", "setAutoGoAhead", { template_id: tpl.id, auto_go_ahead: 1 });
+  const autoRun = await runTemplate(q, (await q(`SELECT * FROM task_templates WHERE id=$1`, [tpl.id]))[0], day(-7));
+  await as("ajay", "completeTask", { task_id: autoRun, output_note: "Sample: posted with the Saturday batch timings." });
 
   await as("mubin", "saveSlot", { slot: 1, note: "Sample: 18 leads yesterday, 4 converted." });
   await as("mubin", "logAudit", {

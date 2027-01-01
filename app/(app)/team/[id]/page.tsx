@@ -14,10 +14,11 @@ export default async function Person({ params }: { params: Promise<{ id: string 
   const id = Number((await params).id) || 0;
   if (id !== u.id && u.approval_tier < 2) notFound();
   const [p] = await q(
-    `SELECT id, username, full_name, role_title, role, approval_tier, skills, backup_ids, branch_ids, is_on_leave, is_active FROM users WHERE id=$1`, [id]);
+    `SELECT id, username, full_name, role_title, role, approval_tier, skills, backup_ids, branch_ids, is_on_leave, is_active,
+       can_scope_approve, can_creative_approve, can_override FROM users WHERE id=$1`, [id]);
   if (!p) notFound();
   const [tasks, people, branches, events] = await Promise.all([
-    q(`SELECT t.id, t.title, t.status, t.due_at FROM tasks t WHERE t.assigned_to=$1 AND t.status<>'completed' AND t.stage_type NOT IN ('parent','approval')
+    q(`SELECT t.id, t.title, t.status, t.due_at FROM tasks t WHERE t.assigned_to=$1 AND t.status<>'completed' AND t.stage_type NOT IN ('parent','approval','scope')
        AND ($2::int[] IS NULL OR t.branch_id=ANY($2)) ORDER BY (t.status='locked'), t.due_at`, [id, u.branch_ids]),
     activeUsers(), visibleBranches(u), history(q, "user", id),
   ]);
@@ -26,7 +27,7 @@ export default async function Person({ params }: { params: Promise<{ id: string 
   return (
     <>
       <Head title={p.full_name}>
-        <Form op="toggleLeave" hidden={{ user_id: id }} className="row">{p.is_on_leave && <span className="chip s-pending_approval">On leave</span>}<Submit kind="quiet">{p.is_on_leave ? "Mark as back" : "Mark as on leave"}</Submit></Form>
+        {(id === u.id || canManage(u, p)) && <Form op="toggleLeave" hidden={{ user_id: id }} className="row">{p.is_on_leave && <span className="chip s-pending_approval">On leave</span>}<Submit kind="quiet">{p.is_on_leave ? "Mark as back" : "Mark as on leave"}</Submit></Form>}
       </Head>
       <Section title="Unfinished tasks" count={tasks.length}>
         {!tasks.length ? <Empty>No unfinished tasks.</Empty> : !backups.length && !others.length ? <Empty>No backup is set, so ask Basil to reassign these.</Empty> : (
